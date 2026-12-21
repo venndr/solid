@@ -11,11 +11,16 @@
 #   WARMUP=1        warmup seconds per job (default: 1)
 #   TIME=3          measurement seconds per job (default: 3)
 #   MEMORY=1        memory measurement seconds per job, 0 to skip (default: 1)
+#   PARTIALS=memory  load sources from disk (default), memory, or cached (parsed)
 #   BASELINE=path   compare renders against a second dev build (see README)
+#   BASELINE_PARTIALS=disk   compare partial modes, using this build unless BASELINE is set
 
 Code.require_file("support.exs", __DIR__)
 
 root = Path.join(__DIR__, "fixtures")
+mode = System.get_env("PARTIALS", "disk")
+baseline = System.get_env("BASELINE")
+baseline_mode = System.get_env("BASELINE_PARTIALS")
 
 seconds = fn name, default ->
   name |> System.get_env(default) |> Float.parse() |> elem(0)
@@ -36,8 +41,9 @@ fixtures =
   |> Enum.map(fn name ->
     dir = Path.join(root, name)
     template_dir = Path.join(dir, "templates")
-    opts = [file_system: {Bench.FileSystem, template_dir}]
-    source = File.read!(Path.join(template_dir, "index.liquid"))
+    opts = Bench.FileSystem.options(template_dir, mode)
+    {file_system, instance} = opts[:file_system]
+    {:ok, source} = file_system.read_template_file("index.liquid", instance)
     data = dir |> Path.join("data.json") |> File.read!() |> Jason.decode!()
 
     {name, source, data, opts}
@@ -56,9 +62,27 @@ Enum.each(fixtures, fn {name, source, data, opts} ->
   end
 end)
 
-if baseline = System.get_env("BASELINE") do
-  Bench.Compare.run(fixtures, baseline, Mix.Project.build_path())
+if baseline || baseline_mode do
+  before = baseline_mode || mode
+  current = Mix.Project.build_path()
+  IO.puts("Partials: #{before} → #{mode}")
+
+  pairs =
+    for {name, source, data, opts} <- fixtures do
+      old_opts =
+        if before == mode do
+          opts
+        else
+          Bench.FileSystem.options(Path.join([root, name, "templates"]), before)
+        end
+
+      {name, {source, data, old_opts}, {source, data, opts}}
+    end
+
+  Bench.Compare.run(pairs, baseline || current, current)
 else
+  IO.puts("Partials: #{mode}")
+
   opts_for = fn suite ->
     [
       title: suite,

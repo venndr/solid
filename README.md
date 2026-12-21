@@ -153,6 +153,35 @@ caller's input even when `key` is shadowed. Assignments made inside the
 partial stay local. To disable `include`, remove it from `Solid.Tag.default_tags/0`
 and pass the resulting map as the `:tags` option to `Solid.parse/2`.
 
+### In-memory partials
+
+To avoid file reads during rendering, load the sources into a map once
+and pass it as the file system instance. Both tags can use the same map.
+
+```elixir
+defmodule MemoryFileSystem do
+  @behaviour Solid.FileSystem
+
+  @impl true
+  def read_template_file(name, templates) do
+    name = if String.ends_with?(name, ".liquid"), do: name, else: name <> ".liquid"
+
+    case Map.fetch(templates, name) do
+      {:ok, source} -> {:ok, source}
+      :error -> {:error, %Solid.FileSystem.Error{reason: "No such template '#{name}'"}}
+    end
+  end
+end
+
+templates = %{"header.liquid" => "<h1>{{ title }}</h1>"}
+page = Solid.parse!("{% include 'header' %}")
+opts = [file_system: {MemoryFileSystem, templates}]
+Solid.render!(page, %{"title" => "Welcome"}, opts) |> IO.iodata_to_binary()
+# => "<h1>Welcome</h1>"
+```
+
+The map holds template source. To skip repeated parsing as well, use a cache.
+
 ## Caching
 
 Both `render` and `include` read the current source on every invocation.

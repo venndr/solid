@@ -1,6 +1,19 @@
+defmodule Bench.PartialCache do
+  @moduledoc false
+  @behaviour Solid.Caching
+
+  # The fixture set is fixed for the lifetime of this benchmark VM. Keep
+  # parsed partials available to Benchee's separate memory measurement processes.
+  @impl true
+  def get(key), do: :persistent_term.get({__MODULE__, key}, {:error, :not_found})
+
+  @impl true
+  def put(key, template), do: :persistent_term.put({__MODULE__, key}, {:ok, template})
+end
+
 defmodule Bench.FileSystem do
   @moduledoc """
-  Reads partials verbatim from `<root>/<name>`.
+  Reads partials from a fixture directory or a preloaded map of sources.
 
   The fixtures reference partials by their full file name (e.g.
   `{% render "snippet.liquid" %}`), which `Solid.LocalFileSystem` rejects
@@ -8,7 +21,33 @@ defmodule Bench.FileSystem do
   """
   @behaviour Solid.FileSystem
 
+  def options(root, "disk"), do: [file_system: {__MODULE__, root}]
+
+  def options(root, mode) when mode in ["memory", "cached"] do
+    files =
+      root
+      |> Path.join("**/*.liquid")
+      |> Path.wildcard()
+      |> Map.new(fn path -> {Path.relative_to(path, root), File.read!(path)} end)
+
+    opts = [file_system: {__MODULE__, files}]
+    if mode == "cached", do: [{:cache_module, Bench.PartialCache} | opts], else: opts
+  end
+
+  def options(_, mode) do
+    raise ArgumentError, "expected disk, memory or cached for partials, got #{inspect(mode)}"
+  end
+
   @impl true
+  def read_template_file(name, files) when is_map(files) do
+    name = if String.ends_with?(name, ".liquid"), do: name, else: name <> ".liquid"
+
+    case Map.fetch(files, name) do
+      {:ok, _} = result -> result
+      :error -> {:error, %Solid.FileSystem.Error{reason: "No such template '#{name}'"}}
+    end
+  end
+
   def read_template_file(name, root) do
     case File.read(Path.join(root, name)) do
       {:ok, contents} ->
@@ -30,12 +69,12 @@ defmodule Bench.Compare do
     current = start(candidate)
 
     try do
-      for {name, _, _, _} = fixture <- fixtures do
-        {:ok, new_output, new_n} = warmup(current, fixture)
+      for {name, old_fixture, new_fixture} <- fixtures do
+        {:ok, new_output, sample_current} = warmup(current, new_fixture)
 
-        case warmup(before, fixture) do
-          {:ok, ^new_output, old_n} ->
-            compare(name, fixture, before, current, old_n, new_n)
+        case warmup(before, old_fixture) do
+          {:ok, ^new_output, sample_before} ->
+            compare(name, sample_before, sample_current)
 
           {:ok, _, _} ->
             raise("different render results for #{name}")
@@ -43,7 +82,7 @@ defmodule Bench.Compare do
           {:error, error} ->
             # Some revisions predate include. Keep measuring the current
             # renderer, without claiming a speedup for missing functionality.
-            samples = for _ <- 1..21, do: sample(current, fixture, new_n)
+            samples = for _ <- 1..21, do: sample_current.()
             reason = error |> Exception.message() |> String.split("\n", parts: 2) |> hd()
             IO.puts("#{name}   #{median(samples)} µs/render   (no baseline: #{reason})")
         end
@@ -54,14 +93,14 @@ defmodule Bench.Compare do
     end
   end
 
-  defp compare(name, fixture, before, current, old_n, new_n) do
+  defp compare(name, sample_before, sample_current) do
     pairs =
       for round <- 1..21 do
         if rem(round, 2) == 1 do
-          {sample(before, fixture, old_n), sample(current, fixture, new_n)}
+          {sample_before.(), sample_current.()}
         else
-          new = sample(current, fixture, new_n)
-          {sample(before, fixture, old_n), new}
+          new = sample_current.()
+          {sample_before.(), new}
         end
       end
 
@@ -93,7 +132,8 @@ defmodule Bench.Compare do
   defp warmup(peer, fixture) do
     with {:ok, output, _} <- :peer.call(peer, __MODULE__, :batch, [fixture, 100], :infinity) do
       time = sample(peer, fixture, 200)
-      {:ok, output, max(1, round(20_000 / time))}
+      n = max(1, round(20_000 / time))
+      {:ok, output, fn -> sample(peer, fixture, n) end}
     end
   end
 
@@ -105,13 +145,16 @@ defmodule Bench.Compare do
   defp median(values),
     do: values |> Enum.sort() |> Enum.at(div(length(values), 2)) |> Float.round(2)
 
-  # Runs on a worker. Parsing, result verification and IPC are outside the timer.
-  def batch({_, source, data, opts}, n) do
+  # Entry template parsing, result verification and IPC are outside the timer.
+  # Any work to load and parse partials is included in each render.
+  def batch({source, data, opts}, n) do
     with {:ok, template} <- Solid.parse(source, opts) do
       output = Solid.render(template, data, opts)
       :erlang.garbage_collect()
-      {time, _} = :timer.tc(fn -> render(template, data, opts, n) end, :nanosecond)
-      {:ok, output, time / n / 1_000}
+      start = System.monotonic_time(:nanosecond)
+      render(template, data, opts, n)
+      elapsed = System.monotonic_time(:nanosecond) - start
+      {:ok, output, elapsed / n / 1_000}
     end
   end
 

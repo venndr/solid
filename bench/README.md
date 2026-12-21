@@ -11,10 +11,33 @@ fixture without errors. See the comment at the top of `bench/run.exs` for the en
 variables that narrow the run (`ONLY`) or adjust timings (`WARMUP`, `TIME`,
 `MEMORY`).
 
-`001` and `006` exercise both `include` and `render`. Their render times
-include reading the partial files from disk and parsing them with the
-default `Solid.Caching.NoCache` adapter. To run just these two fixtures, use
-`ONLY=001,006 mix run bench/run.exs`.
+## Measuring partials
+
+Fixtures `001` and `006` exercise both `include` and `render`. Use `PARTIALS`
+to choose how the benchmark loads their templates. The entry template is
+always parsed before timing renders.
+
+| Mode | Source lookup during rendering | Partial parsing |
+| --- | --- | --- |
+| `disk` (default) | Read the file on every call | Every call |
+| `memory` | Look up the source in a map | Every call |
+| `cached` | Look up the source in the same kind of map | Reuse parsed partials through `Solid.Caching` |
+
+The memory modes load each fixture's `.liquid` files into a separate map
+before timing. The map accepts names with or without the extension and
+never falls back to disk. The cache is local to the benchmark VM and is
+warmed before timing. Each render still evaluates the current data.
+
+Run Benchee without file reads during rendering with
+`ONLY=001,006 PARTIALS=memory mix run bench/run.exs`.
+
+To isolate the cost of file access, compare two modes on the **same build**.
+The second command measures the additional effect of caching parsed partials.
+
+```sh
+ONLY=001,006 BASELINE_PARTIALS=disk PARTIALS=memory mix run bench/run.exs
+ONLY=001,006 BASELINE_PARTIALS=memory PARTIALS=cached mix run bench/run.exs
+```
 
 ## Comparing render speed across revisions
 
@@ -37,8 +60,12 @@ calls to `Solid.render!/3` on an already parsed template are timed.
 
 The two times are median microseconds per render for each build. The speedup
 is the median of the 21 ratios, so it can differ from the ratio of the two
-displayed times. Use `ONLY` to select fixtures. Leave `BASELINE` unset for
-the regular Benchee measurements of parsing, rendering and memory use.
+displayed times. Use `ONLY` to select fixtures. Leave both `BASELINE` and
+`BASELINE_PARTIALS` unset for the regular Benchee measurements of parsing,
+rendering and memory use.
+
+`PARTIALS` applies to both builds unless you set `BASELINE_PARTIALS`.
+Use the same mode on both sides to isolate renderer changes.
 
 When the baseline cannot parse a fixture, the runner prints the current time
 and the baseline's parse error. This happens for `001` and `006` with versions
@@ -54,7 +81,7 @@ baseline=$(mktemp -d)
 git archive 62cc1cf | tar -xf - -C "$baseline"
 git archive HEAD lib/solid/tag.ex lib/solid/partial.ex lib/solid/tags/include_tag.ex | tar -xf - -C "$baseline"
 (cd "$baseline" && mix deps.get && mix compile)
-ONLY=001,006 BASELINE="$baseline/_build/dev" mix run bench/run.exs
+ONLY=001,006 PARTIALS=memory BASELINE="$baseline/_build/dev" mix run bench/run.exs
 ```
 
 ## Fixtures
