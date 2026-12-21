@@ -61,70 +61,84 @@ defmodule Solid.Tag.For do
 
   @impl true
   def render(
-        [{:field, [enumerable_key]}, {:enumerable, enumerable}, {:parameters, parameters} | _] =
-          exp,
+        [{:field, [key]}, {:enumerable, source}, {:parameters, parameters} | blocks],
         context,
         options
       ) do
-    {:ok, enumerable, context} = enumerable(enumerable, context, options)
+    {:ok, enumerable, context} = enumerable(source, context, options)
 
-    enumerable = apply_parameters(enumerable, parameters)
-
-    do_for(enumerable_key, enumerable, exp, context, options)
+    render_values(
+      key,
+      enumerable,
+      parameters,
+      blocks[:result],
+      blocks[:else_exp][:result],
+      context,
+      options
+    )
   end
 
-  defp do_for(_, [], exp, context, _options) do
-    exp = Keyword.get(exp, :else_exp)
-    {exp[:result], context}
+  @doc false
+  def render_values(key, values, parameters, body, default, context, options) do
+    case apply_parameters(values, parameters) do
+      [] -> {default, context}
+      items -> do_for(key, items, body, context, options)
+    end
   end
 
-  defp do_for(enumerable_key, enumerable, exp, context, options) do
-    exp = Keyword.get(exp, :result)
+  defp do_for(key, enumerable, body, context, options) do
     length = Enum.count(enumerable)
+    items = if is_list(enumerable), do: enumerable, else: Enum.to_list(enumerable)
 
     {result, context} =
-      enumerable
-      |> Enum.with_index(0)
-      |> Enum.reduce({[], context}, fn {v, index}, {acc_result, acc_context_initial} ->
-        acc_context =
-          acc_context_initial
-          |> set_enumerable_value(enumerable_key, v)
-          |> maybe_put_forloop_map(enumerable_key, index, length)
+      case body do
+        {:items, entries} ->
+          # MG restores an existing outer forloop and otherwise retains the
+          # first row's metadata after a loop with no break or continue.
+          initial = context.iteration_vars
 
-        try do
-          {result, acc_context} = Solid.render(exp, acc_context, options)
-          acc_context = restore_initial_forloop_value(acc_context, acc_context_initial)
-          {[result | acc_result], acc_context}
-        catch
-          {:break_exp, result, context} ->
-            throw({:result, [result | acc_result], context})
+          context =
+            if items != [] and not is_map_key(initial, "forloop") do
+              %{
+                context
+                | iteration_vars: Map.put(initial, "forloop", build_forloop_map(0, length))
+              }
+            else
+              context
+            end
 
-          {:continue_exp, result, context} ->
-            {[result | acc_result], context}
-        end
-      end)
+          Solid.Renderer.render_items(items, key, entries, context, options)
 
-    context = %{context | iteration_vars: Map.delete(context.iteration_vars, enumerable_key)}
-    {[text: Enum.reverse(result)], context}
-  catch
-    {:result, result, context} ->
-      context = %{context | iteration_vars: Map.delete(context.iteration_vars, enumerable_key)}
-      {[text: Enum.reverse(result)], context}
+        entries ->
+          rows(items, 0, length, key, entries, context, options, [])
+      end
+
+    {[text: result], %{context | iteration_vars: Map.delete(context.iteration_vars, key)}}
   end
 
-  defp set_enumerable_value(acc_context, key, value) do
-    iteration_vars = Map.put(acc_context.iteration_vars, key, value)
-    %{acc_context | iteration_vars: iteration_vars}
-  end
+  defp rows([], _, _, _, _, context, _, acc), do: {:lists.reverse(acc), context}
 
-  defp maybe_put_forloop_map(acc_context, key, index, length) when key != "forloop" do
-    map = build_forloop_map(index, length)
-    iteration_vars = Map.put(acc_context.iteration_vars, "forloop", map)
-    %{acc_context | iteration_vars: iteration_vars}
-  end
+  defp rows([item | rest], index, length, key, entries, context, options, acc) do
+    vars = Map.put(context.iteration_vars, key, item)
 
-  defp maybe_put_forloop_map(acc_context, _key, _index, _length) do
-    acc_context
+    vars =
+      if key == "forloop",
+        do: vars,
+        else: Map.put(vars, "forloop", build_forloop_map(index, length))
+
+    result =
+      try do
+        {row, updated} = Solid.render(entries, %{context | iteration_vars: vars}, options)
+        {row, restore_initial_forloop_value(updated, context)}
+      catch
+        {:continue_exp, row, updated} -> {row, updated}
+        {:break_exp, row, updated} -> {:break, row, updated}
+      end
+
+    case result do
+      {:break, row, updated} -> {:lists.reverse([row | acc]), updated}
+      {row, updated} -> rows(rest, index + 1, length, key, entries, updated, options, [row | acc])
+    end
   end
 
   defp build_forloop_map(index, length) do

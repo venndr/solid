@@ -16,15 +16,19 @@ defmodule Solid.Object do
     {:ok, stringify!(value), context}
   end
 
-  defp stringify!(value) when is_list(value) do
+  @doc false
+  def stringify!(value) when is_binary(value), do: value
+  def stringify!(value) when is_integer(value), do: Integer.to_string(value)
+
+  def stringify!(value) when is_list(value) do
     value
     |> List.flatten()
     |> Enum.join()
   end
 
-  defp stringify!(value) when is_map(value) and not is_struct(value) do
-    "#{inspect(value)}"
+  def stringify!(value) when is_map(value) and not is_struct(value) do
+    inspect(value)
   end
 
-  defp stringify!(value), do: to_string(value)
+  def stringify!(value), do: to_string(value)
 end

@@ -6,35 +6,9 @@ defmodule Solid.Parser.Base do
     quote location: :keep,
           bind_quoted: [custom_tag_modules: custom_tag_modules, excluded_tags: excluded_tags] do
       import NimbleParsec
-      alias Solid.Parser.{Literal, Variable, Argument, BaseTag}
-
-      space = Literal.whitespace(min: 0)
-
       opening_object = string("{{")
-      opening_wc_object = string("{{-")
-      closing_object = string("}}")
-      closing_wc_object = string("-}}")
-
-      opening_tag = BaseTag.opening_tag()
-      closing_tag = BaseTag.closing_tag()
-      opening_wc_tag = string("{%-")
-
-      closing_wc_object_and_whitespace =
-        closing_wc_object
-        |> concat(Literal.whitespace(min: 0))
-        |> ignore()
-
-      object =
-        ignore(opening_object)
-        # At this stage whitespace control has been handled as part of the liquid_entry
-        |> ignore(optional(string("-")))
-        |> ignore(space)
-        |> lookahead_not(closing_object)
-        |> tag(Argument.argument(), :argument)
-        |> optional(tag(repeat(Argument.filter()), :filters))
-        |> ignore(space)
-        |> ignore(choice([closing_wc_object_and_whitespace, closing_object]))
-        |> tag(:object)
+      opening_tag = Solid.Parser.BaseTag.opening_tag()
+      object = parsec({Solid.Parser.Output, :object})
 
       base_tags =
         [
@@ -66,36 +40,46 @@ defmodule Solid.Parser.Base do
           end)
         end
 
-      all_tags = base_tags ++ (custom_tags || [])
+      # Existing MG applications often register their own include tag.
+      # Keep their parser and rendering callbacks ahead of the bundled one.
+      include =
+        if Solid.Tag.Include in excluded_tags do
+          []
+        else
+          [tag(Solid.Tag.Include.spec(__MODULE__), Solid.Tag.Include)]
+        end
+
+      all_tags = base_tags ++ (custom_tags || []) ++ include
 
       tags =
         choice(all_tags)
         |> tag(:tag)
 
+      # Consume runs of text without trying every tag and whitespace prefix
+      # at every codepoint. NimbleParsec still tracks the original line/offset.
       text =
-        lookahead_not(
-          choice([
-            Literal.whitespace(min: 1)
-            |> concat(opening_wc_object),
-            Literal.whitespace(min: 1)
-            |> concat(opening_wc_tag),
-            opening_object,
-            opening_tag
-          ])
-        )
-        |> utf8_string([], 1)
+        choice([
+          utf8_string([not: ?{], min: 1),
+          lookahead_not(choice([opening_object, opening_tag])) |> string("{")
+        ])
         |> times(min: 1)
-        |> reduce({Enum, :join, []})
-        |> tag(:text)
+        |> post_traverse({Solid.Parser.Base, :text, []})
 
-      leading_whitespace =
-        Literal.whitespace(min: 1)
-        |> lookahead(choice([opening_wc_object, opening_wc_tag]))
-        |> ignore()
-
-      defcombinator(:liquid_entry, repeat(choice([object, tags, text, leading_whitespace])))
+      defcombinator(:liquid_entry, repeat(choice([object, tags, text])))
 
       defparsec(:parse, parsec(:liquid_entry) |> eos())
     end
+  end
+
+  @doc false
+  def text(rest, chunks, context, _line, _offset) do
+    text =
+      case chunks do
+        [chunk] -> chunk
+        _ -> chunks |> :lists.reverse() |> IO.iodata_to_binary()
+      end
+
+    text = Solid.Parser.Output.prefix(text, rest)
+    if text == "", do: {rest, [], context}, else: {rest, [text: [text]], context}
   end
 end

@@ -3,6 +3,8 @@ defmodule Solid.Filter do
   Standard filters
   """
 
+  alias Solid.StringHelper
+
   import Kernel, except: [abs: 1, ceil: 1, round: 1, floor: 1, apply: 2]
 
   @doc """
@@ -112,7 +114,7 @@ defmodule Solid.Filter do
   "1"
   """
   @spec capitalize(any) :: String.t()
-  def capitalize(input), do: to_string(input) |> String.capitalize()
+  def capitalize(input), do: to_string(input) |> StringHelper.capitalize()
 
   @doc """
   Rounds the input up to the nearest whole number. Liquid tries to convert the input to a number before the filter is applied.
@@ -230,7 +232,7 @@ defmodule Solid.Filter do
   ""
   """
   @spec upcase(any) :: String.t()
-  def upcase(input), do: input |> to_string |> String.upcase()
+  def upcase(input), do: input |> to_string |> StringHelper.upcase()
 
   @doc """
   Makes each character in a string lowercase.
@@ -246,7 +248,7 @@ defmodule Solid.Filter do
   ""
   """
   @spec downcase(any) :: String.t()
-  def downcase(input), do: input |> to_string |> String.downcase()
+  def downcase(input), do: input |> to_string |> StringHelper.downcase()
 
   @doc """
   Returns the first item of an array.
@@ -578,7 +580,7 @@ defmodule Solid.Filter do
   """
   @spec size(String.t() | list) :: non_neg_integer
   def size(input) when is_list(input), do: Enum.count(input)
-  def size(input), do: String.length(input)
+  def size(input), do: StringHelper.grapheme_length(input)
 
   @doc """
   Returns a substring of 1 character beginning at the index specified by the argument passed in.
@@ -600,6 +602,11 @@ defmodule Solid.Filter do
   @spec slice(String.t(), integer, non_neg_integer | nil) :: String.t()
   def slice(input, offset, length \\ nil)
   def slice(input, offset, nil), do: String.at(input, offset)
+
+  def slice(input, offset, length)
+      when is_binary(input) and is_integer(offset) and is_integer(length) and length >= 0,
+      do: StringHelper.slice(input, offset, length)
+
   def slice(input, offset, length), do: String.slice(input, offset, length)
 
   @doc """

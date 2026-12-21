@@ -17,6 +17,7 @@ defmodule Solid.Context do
             counter_vars: %{},
             iteration_vars: %{},
             cycle_state: %{},
+            partials: nil,
             errors: [],
             matcher_module: Solid.Matcher
 
@@ -25,10 +26,13 @@ defmodule Solid.Context do
           counter_vars: map,
           iteration_vars: %{optional(String.t()) => term},
           cycle_state: map,
-          errors: list(Solid.UndefinedVariableError),
+          partials: map() | nil | :external | {binary(), module(), binary()},
+          errors: [Exception.t()],
           matcher_module: module
         }
   @type scope :: :counter_vars | :vars | :iteration_vars
+
+  def put_errors(context, []), do: context
 
   def put_errors(context, errors) when is_list(errors) do
     %{context | errors: errors ++ context.errors}
@@ -49,10 +53,13 @@ defmodule Solid.Context do
   @spec get_in(t(), [term()], [scope], keyword()) ::
           {:ok, term} | {:error, {:not_found, [term()]}}
   def get_in(context, key, scopes, opts \\ []) do
-    resolved_key = resolve_references(context, key, scopes, opts)
-
-    lookup_key(context, resolved_key, scopes, opts)
+    key = if references?(key), do: resolve_references(context, key, scopes, opts), else: key
+    lookup_key(context, key, scopes, opts)
   end
+
+  defp references?([]), do: false
+  defp references?([{:reference, _} | _]), do: true
+  defp references?([_ | tail]), do: references?(tail)
 
   @doc """
   Find the current value that `cycle` must return
@@ -97,20 +104,25 @@ defmodule Solid.Context do
   # remaining scopes are never evaluated. An {:ok, nil} match is kept as a
   # fallback but can still be overridden by a non-nil match from a later scope.
   defp lookup_key(context, key, scopes, opts) do
-    Enum.reduce_while(scopes, {:error, {:not_found, key}}, fn scope, acc ->
-      case get_from_scope(context, scope, key, opts) do
-        {:ok, nil} -> {:cont, {:ok, nil}}
-        {:ok, _} = value -> {:halt, value}
-        _error -> {:cont, acc}
-      end
-    end)
+    lookup_key(context, key, scopes, opts, :missing)
   end
 
-  defp cycle_to_map(cycle) do
-    cycle
-    |> Enum.with_index()
-    |> Enum.into(%{}, fn {value, index} -> {index, value} end)
+  defp lookup_key(_context, key, [], _opts, :missing), do: {:error, {:not_found, key}}
+  defp lookup_key(_context, _key, [], _opts, :nil_found), do: {:ok, nil}
+
+  defp lookup_key(context, key, [scope | scopes], opts, found) do
+    case get_from_scope(context, scope, key, opts) do
+      {:ok, nil} -> lookup_key(context, key, scopes, opts, :nil_found)
+      {:ok, _} = value -> value
+      _ -> lookup_key(context, key, scopes, opts, found)
+    end
   end
+
+  defp cycle_to_map(cycle), do: cycle_to_map(cycle, 0, %{})
+  defp cycle_to_map([], _, map), do: map
+
+  defp cycle_to_map([head | tail], index, map),
+    do: cycle_to_map(tail, index + 1, Map.put(map, index, head))
 
   defp get_from_scope(context, :vars, key, opts) do
     context.matcher_module.match(context.vars, key, opts)

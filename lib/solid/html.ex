@@ -21,6 +21,23 @@ defmodule Solid.HTML do
   Conveniences for generating HTML.
   """
 
+  import Bitwise, only: [band: 2, bor: 2, bxor: 2]
+
+  # Check seven bytes without allocating a large integer on the BEAM.
+  # Masking with 0x7A maps ", & and ' to 0x22. Masking with 0x7D maps
+  # < and > to 0x3C. Each XOR result is below 128 in every byte, so a
+  # high bit after subtracting one signals a possible match. False positives
+  # (e.g. #) are resolved by the normal byte-by-byte clauses below.
+  @ones 0x01_01_01_01_01_01_01
+  defguardp escape_free(chunk)
+            when band(
+                   bor(
+                     bxor(band(chunk, @ones * 0x7A), @ones * 0x22) - @ones,
+                     bxor(band(chunk, @ones * 0x7D), @ones * 0x3C) - @ones
+                   ),
+                   @ones * 0x80
+                 ) == 0
+
   @doc ~S"""
   Escapes the given HTML to string.
 
@@ -84,6 +101,10 @@ defmodule Solid.HTML do
       to_iodata(rest, skip + len + 1, original, [acc, part | unquote(insert)])
     end
   end
+
+  defp to_iodata(<<chunk::56, rest::binary>>, skip, original, acc, len)
+       when escape_free(chunk),
+       do: to_iodata(rest, skip, original, acc, len + 7)
 
   defp to_iodata(<<_char, rest::bits>>, skip, original, acc, len) do
     to_iodata(rest, skip, original, acc, len + 1)

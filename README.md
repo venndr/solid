@@ -39,11 +39,11 @@ Experimental VSCode syntax highlighting is available with the [Liquid Sigil](htt
 
 ## Installation
 
-The package can be installed with:
+Pin this MG release in your Mix dependencies.
 
 ```elixir
 def deps do
-  [{:solid, "~> 0.14"}]
+  [{:solid, github: "venndr/solid", tag: "v0.20.0-mg"}]
 end
 ```
 
@@ -199,11 +199,68 @@ If there are any missing variables/filters `Solid.render/3` returns `{:error, er
 `Solid.render!/3` raises if `strict_variables: true` is passed and there are missing variables.
 `Solid.render!/3` raises if `strict_filters: true` is passed and there are missing filters.
 
+## Partials
+
+The MG file system callback returns a template string directly. A map of raw
+strings works without a setup step. This example uses the bundled matchers.
+
+```elixir
+defmodule MyProject.Files do
+  @behaviour Solid.FileSystem
+
+  @impl true
+  def read_template_file(name, files) do
+    key = if String.ends_with?(name, ".liquid"), do: name, else: name <> ".liquid"
+    Map.fetch!(files, key)
+  end
+end
+
+files = %{"card.liquid" => "<h2>{{ title | escape }}</h2>"}
+page = Solid.parse!("{% render 'card', title: name %}")
+opts = [file_system: {MyProject.Files, files}]
+Solid.render!(page, %{"name" => "Tea & coffee"}, opts) |> IO.iodata_to_binary()
+# => "<h2>Tea &amp; coffee</h2>"
+```
+
+Prefer `render` for new templates. It has an isolated scope. The deprecated
+`include` tag also sees caller data, assignments and loop variables. It accepts
+a literal or dynamic name, named arguments, and `with` or `for` bindings.
+
+```liquid
+{% include 'card', title: name %}
+{% include file with product as item %}
+{% include 'row' for products as item %}
+```
+
+For `include`, loop variables and assignments take precedence over arguments.
+Arguments take precedence over the caller's input map. The original inputs are
+available under `parent`. Assignments inside either kind of partial stay local.
+
+MG parsers that register their own `include` still use their own tag when its
+syntax matches. To disable the built-in tag in a custom grammar, pass
+`excluded_tags: [Solid.Tag.Include]` to `use Solid.Parser.Base`.
+
 ## Caching
 
-In order to cache `render`-ed templates, you can write your own cache adapter. It should implement behaviour `Solid.Caching`. By default it uses `Solid.Caching.NoCache` trivial adapter.
+The default parser reuses up to 32 distinct partial sources during one render.
+Solid calls `read_template_file/2` for each tag and looks up the returned content,
+so edits take effect on the next read. Rendered data stays local to each call.
+Pass `cache_module: Solid.Caching.NoCache` to turn off this reuse. Custom parsers
+run for each raw partial unless you opt into reuse.
 
-If you want to use for example [Cachex](https://github.com/whitfin/cachex) for that such implemention would look like:
+For immutable file maps, `files = Solid.FileSystem.prepare(files)` parses the
+sources once across renders. Use the same callback shown above and prepare a new
+map when the sources change. The bundled tags support prepared files. A custom
+tag that handles strings directly can keep using the raw map. Pass `parser: MyParser` to both `prepare/2` and
+`render/3` when using a custom grammar. Solid falls back to the original source
+if the parser changes. Syntax errors surface when a partial is used.
+
+A `Solid.Caching` adapter can share parsed templates between renders. An explicit
+adapter gets a lookup on every read. The default parser keeps the existing cache
+keys. Other parsers have separate keys to prevent a cached template from enabling
+a tag the active parser excludes.
+
+Here is an example using [Cachex](https://github.com/whitfin/cachex).
 
 ```elixir
 defmodule CachexCache do
@@ -220,7 +277,7 @@ defmodule CachexCache do
 
   @impl true
   def put(key, value) do
-    case Cachex.put(:my_cache, key, value) do
+    case Cachex.put(:your_cache_name, key, value) do
       {:ok, true} -> :ok
       {:error, error_msg} -> {:error, error_msg}
     end
@@ -281,6 +338,11 @@ end
 # ...
 Solid.render(template, %{"number" => 4}, matcher_module: MyMatcher)
 ```
+
+## Benchmarks
+
+See the [MG benchmark guide](bench/README.md) to compare raw and prepared
+partials or measure this version against `v0.19.0-mg`.
 
 ## Contributing
 

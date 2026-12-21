@@ -8,35 +8,46 @@ defmodule Solid.Argument do
 
   @spec get([field: [String.t() | integer]] | [value: term], Context.t(), Keyword.t()) ::
           {:ok, term, Context.t()}
-  def get(arg, context, opts \\ []) do
-    scopes = Keyword.get(opts, :scopes, [:iteration_vars, :vars, :counter_vars])
-    {filters, opts} = Keyword.pop(opts, :filters, [])
-    strict_variables = Keyword.get(opts, :strict_variables, false)
+  def get(arg, context, opts \\ [])
 
-    case do_get(arg, context, scopes, opts) do
+  def get(arg, context, []) do
+    get(arg, context, [], [])
+  end
+
+  def get(arg, context, opts) do
+    {filters, opts} = Keyword.pop(opts, :filters, [])
+    get(arg, context, filters, opts)
+  end
+
+  @doc false
+  def get([value: value], context, filters, opts), do: result(value, filters, context, opts)
+
+  def get([field: keys], context, filters, opts) do
+    scopes = Keyword.get(opts, :scopes, [:iteration_vars, :vars, :counter_vars])
+
+    case Context.get_in(context, keys, scopes, opts) do
       {:ok, value} ->
-        {value, context} = apply_filters(value, filters, context, opts)
-        {:ok, value, context}
+        result(value, filters, context, opts)
 
       {:error, {:not_found, key}} ->
         context =
-          if strict_variables do
+          if Keyword.get(opts, :strict_variables, false) do
             Context.put_errors(context, %UndefinedVariableError{variable: key})
           else
             context
           end
 
-        {value, context} = apply_filters(nil, filters, context, opts)
-        {:ok, value, context}
+        result(nil, filters, context, opts)
     end
   end
 
-  defp do_get([value: val], _hash, _scopes, _opts), do: {:ok, val}
+  defp result(input, filters, context, _) when filters in [[], nil], do: {:ok, input, context}
 
-  defp do_get([field: keys], context, scopes, opts),
-    do: Context.get_in(context, keys, scopes, opts)
+  defp result(input, filters, context, opts) do
+    {value, context} = apply_filters(input, filters, context, opts)
+    {:ok, value, context}
+  end
 
-  defp apply_filters(input, nil, context, _opts), do: {input, context}
   defp apply_filters(input, [], context, _opts), do: {input, context}
 
   defp apply_filters(
@@ -62,16 +73,11 @@ defmodule Solid.Argument do
   end
 
   defp apply_filters(input, [{:filter, [filter, {:arguments, args}]} | filters], context, opts) do
-    {values, context} =
-      Enum.reduce(args, {[], context}, fn arg, {values, context} ->
-        {:ok, value, context} = get([arg], context, opts)
-
-        {[value | values], context}
-      end)
+    {values, context} = positional(args, context, opts)
 
     {result, context} =
       filter
-      |> Filter.apply([input | Enum.reverse(values)], opts)
+      |> Filter.apply([input | values], opts)
       |> case do
         {:error, exception, value} ->
           {value, Context.put_errors(context, exception)}
@@ -83,16 +89,27 @@ defmodule Solid.Argument do
     apply_filters(result, filters, context, opts)
   end
 
+  defp positional([], context, _opts), do: {[], context}
+
+  defp positional([arg | args], context, opts) do
+    {:ok, value, context} = get([arg], context, [], opts)
+    {tail, context} = positional(args, context, opts)
+    {[value | tail], context}
+  end
+
   @spec parse_named_arguments(list, Context.t(), Keyword.t()) :: {:ok, list, Context.t()}
   def parse_named_arguments(ast, context, opts \\ []) do
-    {named_arguments, context} =
-      ast
-      |> Enum.chunk_every(2)
-      |> Enum.reduce({%{}, context}, fn [key, value_or_field], {named_arguments, context} ->
-        {:ok, value, context} = get([value_or_field], context, opts)
-        {Map.put(named_arguments, key, value), context}
-      end)
+    {map, context} = bindings(ast, context, opts)
+    {:ok, [map], context}
+  end
 
-    {:ok, List.wrap(named_arguments), context}
+  @doc false
+  def bindings(ast, context, opts), do: bindings(ast, %{}, context, opts)
+
+  defp bindings([], map, context, _opts), do: {map, context}
+
+  defp bindings([name, arg | rest], map, context, opts) do
+    {:ok, value, context} = get([arg], context, opts)
+    bindings(rest, Map.put(map, name, value), context, opts)
   end
 end

@@ -1,6 +1,6 @@
 defmodule Solid.FileSystem do
   @moduledoc """
-  A Solid file system is a way to let your templates retrieve other templates for use with the include tag.
+  A Solid file system is a way to let your templates retrieve other templates for use with the `render` and `include` tags.
 
   You can implement a module that retrieve templates from the database, from the file system using a different path structure, you can provide them as hard-coded inline strings, or any manner that you see fit.
 
@@ -10,21 +10,46 @@ defmodule Solid.FileSystem do
 
   ```elixir
   file_system = Solid.LocalFileSystem.new(template_path)
-  text = Solid.render(template, file_system: {Solid.LocalFileSystem, file_system})
+  text = Solid.render(template, %{}, file_system: {Solid.LocalFileSystem, file_system})
   ```
 
   This will render the template with a LocalFileSystem implementation rooted at 'template_path'.
   """
 
-  # Called by Solid to retrieve a template file
-  @callback read_template_file(binary(), options :: any()) :: String.t() | no_return()
+  defmodule Prepared do
+    @moduledoc false
+    @enforce_keys [:source, :parser, :result]
+    defstruct [:source, :parser, :result]
+  end
+
+  @opaque prepared :: %Prepared{source: binary(), parser: module(), result: term()}
+
+  @callback read_template_file(binary(), options :: any()) ::
+              String.t() | prepared() | no_return()
+
+  @doc """
+  Prepare a map of sources once, for use by a memory-backed file system.
+
+  Return the value directly from read_template_file/2, just as for source
+  strings. Pass the same parser option as at render time. If the parser
+  changes, Solid uses the original source. Invalid templates report their
+  parse errors only when used.
+  """
+  @spec prepare(%{binary() => binary()}, keyword()) :: %{binary() => prepared()}
+  def prepare(sources, opts \\ []) do
+    parser = Keyword.get(opts, :parser, Solid.Parser)
+
+    Map.new(sources, fn {name, source} ->
+      {name, %Prepared{source: source, parser: parser, result: Solid.parse(source, opts)}}
+    end)
+  end
 
   defmodule Error do
     defexception [:reason]
 
-    def message(reason) do
-      reason
-    end
+    @impl true
+    def message(%{reason: reason}) when is_binary(reason), do: reason
+    def message(%{reason: reason}), do: inspect(reason)
   end
 end
 

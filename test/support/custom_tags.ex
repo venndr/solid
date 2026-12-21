@@ -1,4 +1,14 @@
 defmodule CustomTags do
+  defmodule LegacyInclude do
+    @behaviour Solid.Tag
+
+    @impl true
+    def spec(_parser), do: Solid.Tag.basic("include")
+
+    @impl true
+    def render([arguments: [value: name]], _context, opts), do: opts[:prefix] <> name
+  end
+
   defmodule CurrentDate do
     import NimbleParsec
     alias Solid.Parser.{Literal, BaseTag}

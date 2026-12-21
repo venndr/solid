@@ -54,16 +54,19 @@ defmodule Solid do
   @moduledoc """
   Main module to interact with Solid
   """
-  alias Solid.{Object, Tag, Context}
+  alias Solid.{Context, Partial, Renderer, RenderPlan}
 
-  @type errors :: %Solid.UndefinedVariableError{} | %Solid.UndefinedFilterError{}
+  @type errors :: Exception.t()
 
   defmodule Template do
     @type rendered_data :: {:text, iodata()} | {:object, keyword()} | {:tag, list()}
-    @type t :: %__MODULE__{parsed_template: list(rendered_data())}
+    @type t :: %__MODULE__{parsed_template: list(rendered_data()), plan: list() | nil}
 
     @enforce_keys [:parsed_template]
-    defstruct [:parsed_template]
+    defstruct [:parsed_template, :plan]
+
+    @doc false
+    def new(entries), do: %__MODULE__{parsed_template: entries, plan: RenderPlan.compile(entries)}
   end
 
   defmodule TemplateError do
@@ -105,7 +108,7 @@ defmodule Solid do
 
     case parser.parse(text) do
       {:ok, result, _, _, _, _} ->
-        {:ok, %Template{parsed_template: result}}
+        {:ok, Template.new(result)}
 
       {:error, reason, _, _, line, _} ->
         {:error, TemplateError.exception([reason, line, String.slice(text, 0..20)])}
@@ -147,9 +150,11 @@ defmodule Solid do
 
   ## Options
 
-  - `file_system`: a tuple of {FileSystemModule, options}. If this option is not specified, `Solid` uses `Solid.BlankFileSystem` which raises an error when the `render` tag is used. `Solid.LocalFileSystem` can be used or a custom module may be implemented. See `Solid.FileSystem` for more details.
+  - `file_system`: a tuple of {FileSystemModule, options}. If this option is not specified, `Solid` uses `Solid.BlankFileSystem` which raises an error when `render` or `include` is used. `Solid.LocalFileSystem` can be used or a custom module may be implemented. See `Solid.FileSystem` for more details.
 
-  - `custom_filters`: a module name where additional filters are defined. The base filters (thos from `Solid.Filter`) still can be used, however, custom filters always take precedence.
+  - `cache_module`: a `Solid.Caching` adapter for partials. By default, the built-in parser reuses up to 32 sources within one render. Pass `Solid.Caching.NoCache` to disable reuse.
+
+  - `custom_filters`: a module name where additional filters are defined. The base filters (those from `Solid.Filter`) still can be used, however, custom filters always take precedence.
 
   - `strict_variables`: if `true`, it collects an error when a variable is referenced in the template, but not given in the map
 
@@ -166,35 +171,20 @@ defmodule Solid do
 
   @spec render(%Template{}, map, Keyword.t()) :: {:ok, iolist} | {:error, list(errors), iolist}
   @spec render(list, %Context{}, Keyword.t()) :: {iolist, %Context{}}
-  def render(%Template{parsed_template: parsed_template}, hash, options) do
+  def render(%Template{} = template, hash, options) do
     matcher_module = Keyword.get(options, :matcher_module, Solid.Matcher)
-    context = %Context{counter_vars: hash, matcher_module: matcher_module}
 
-    {result, context} = render(parsed_template, context, options)
+    context = %Context{
+      counter_vars: hash,
+      matcher_module: matcher_module,
+      partials: Partial.init(options)
+    }
 
+    {result, context} = Renderer.template(template, context, options)
     process_result(result, context)
-  catch
-    {exp, result, context} when exp in [:break_exp, :continue_exp] ->
-      process_result(result, context)
   end
 
-  def render(text, context = %Context{}, options) do
-    {result, context} =
-      Enum.reduce(text, {[], context}, fn entry, {acc, context} ->
-        try do
-          {result, context} = do_render(entry, context, options)
-          {[result | acc], context}
-        catch
-          {:break_exp, result, context} ->
-            throw({:break_exp, Enum.reverse([result | acc]), context})
-
-          {:continue_exp, result, context} ->
-            throw({:continue_exp, Enum.reverse([result | acc]), context})
-        end
-      end)
-
-    {Enum.reverse(result), context}
-  end
+  def render(text, context = %Context{}, options), do: Renderer.render(text, context, options)
 
   defp process_result(result, context) do
     if context.errors == [] do
@@ -202,27 +192,6 @@ defmodule Solid do
     else
       # Errors are accumulated by prepending to the errors list
       {:error, Enum.reverse(context.errors), result}
-    end
-  end
-
-  defp do_render({:text, string}, context, _options), do: {string, context}
-
-  defp do_render({:object, object}, context, options) do
-    {:ok, object_text, context} = Object.render(object, context, options)
-    {object_text, context}
-  end
-
-  defp do_render({:tag, tag}, context, options) do
-    render_tag(tag, context, options)
-  end
-
-  defp render_tag(tag, context, options) do
-    {result, context} = Tag.eval(tag, context, options)
-
-    if result do
-      render(result, context, options)
-    else
-      {"", context}
     end
   end
 end

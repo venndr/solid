@@ -38,52 +38,18 @@ defmodule Solid.Tag.Render do
         options
       ) do
     {:ok, template, context} = Solid.Argument.get(template_binding, context, options)
-    cache_module = Keyword.get(options, :cache_module, Solid.Caching.NoCache)
+    args = Keyword.get(argument_binding, :named_arguments, [])
+    binding = Keyword.get(with_binding, :with_parameter, [])
+    args = if binding == [], do: args, else: Keyword.merge(args, Enum.reverse(binding))
+    {vars, context} = Solid.Argument.bindings(args, context, options)
 
-    {:ok, binding_vars, context} =
-      Keyword.get(argument_binding || [], :named_arguments, [])
-      |> Keyword.merge(Enum.reverse(Keyword.get(with_binding || [], :with_parameter, [])))
-      |> Solid.Argument.parse_named_arguments(context, options)
+    case Solid.Partial.load(template, context, options) do
+      {{:ok, template}, context} ->
+        {text, context} = Solid.Partial.render(template, vars, context, options)
+        {[text: text], context}
 
-    binding_vars =
-      binding_vars
-      |> Enum.concat()
-      |> Map.new()
-
-    {file_system, instance} = options[:file_system] || {Solid.BlankFileSystem, nil}
-
-    template_str = file_system.read_template_file(template, instance)
-
-    cache_key = :md5 |> :crypto.hash(template_str) |> Base.encode16(case: :lower)
-
-    result =
-      case apply(cache_module, :get, [cache_key]) do
-        {:ok, cached_template} ->
-          {:ok, cached_template}
-
-        {:error, :not_found} ->
-          parse_and_cache_partial(template_str, options, cache_key, cache_module)
-      end
-
-    case result do
-      {:ok, template} ->
-        case Solid.render(template, binding_vars, options) do
-          {:ok, rendered_text} ->
-            {[text: rendered_text], context}
-
-          {:error, errors, rendered_text} ->
-            {[text: rendered_text], Solid.Context.put_errors(context, Enum.reverse(errors))}
-        end
-
-      {:error, exception} ->
-        {[], Solid.Context.put_errors(context, [exception])}
-    end
-  end
-
-  defp parse_and_cache_partial(template_str, options, cache_key, cache_module) do
-    with {:ok, template} <- Solid.parse(template_str, options) do
-      apply(cache_module, :put, [cache_key, template])
-      {:ok, template}
+      {{:error, error}, context} ->
+        {[], Solid.Context.put_errors(context, error)}
     end
   end
 end

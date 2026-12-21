@@ -65,12 +65,17 @@ defmodule Solid.Matcher.Builtins do
 
       if :map in unquote(included) do
         defimpl Solid.Matcher, for: Map do
+          # Let the renderer distinguish this implementation from a replacement
+          # installed by an application with `except: [:map]`.
+          @doc false
+          def __solid_builtin__, do: true
+
           def match(data, [], _opts) do
             {:ok, data}
           end
 
           def match(data, ["size" | tail], opts),
-            do: data |> Map.get("size", Enum.count(data)) |> @protocol.match(tail, opts)
+            do: data |> Map.get("size", map_size(data)) |> @protocol.match(tail, opts)
 
           def match(data, [head | []], _opts) do
             case Map.fetch(data, head) do
@@ -93,7 +98,7 @@ defmodule Solid.Matcher.Builtins do
           def match(current, [], _opts), do: {:ok, current}
 
           def match(data, ["size" | tail], opts),
-            do: data |> String.length() |> @protocol.match(tail, opts)
+            do: data |> Solid.StringHelper.grapheme_length() |> @protocol.match(tail, opts)
 
           def match(_data, [i | _], _opts) when is_integer(i) do
             {:error, :not_found}

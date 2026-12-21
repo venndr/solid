@@ -71,54 +71,51 @@ defmodule Solid.Expression do
   false
   """
   @spec eval({value, atom, value} | value) :: boolean
-  def eval({nil, :contains, _v2}), do: false
-  def eval({_v1, :contains, nil}), do: false
-  def eval({v1, :contains, v2}) when is_list(v1), do: v2 in v1
-  def eval({v1, :contains, v2}), do: String.contains?(v1, v2)
-  def eval({v1, :<=, nil}) when is_number(v1), do: false
-  def eval({v1, :<, nil}) when is_number(v1), do: false
-  def eval({nil, :>=, v2}) when is_number(v2), do: false
-  def eval({nil, :>, v2}) when is_number(v2), do: false
-  def eval({v1, :==, :empty}) when is_list(v1), do: v1 == []
-  def eval({v1, :!=, :empty}) when is_list(v1), do: v1 != []
-  def eval({v1, :==, :empty}) when is_binary(v1), do: v1 == ""
-  def eval({v1, :!=, :empty}) when is_binary(v1), do: v1 != ""
-  def eval({v1, op, v2}), do: apply(Kernel, op, [v1, v2])
+  def eval({v1, op, v2}), do: eval_op(v1, op, v2)
+  def eval(value), do: value not in [nil, false]
 
-  def eval(value) do
-    if value do
-      true
-    else
-      false
-    end
-  end
+  @doc false
+  def eval_op(nil, :contains, _v2), do: false
+  def eval_op(_v1, :contains, nil), do: false
+  def eval_op(v1, :contains, v2) when is_list(v1), do: v2 in v1
+  def eval_op(v1, :contains, v2), do: String.contains?(v1, v2)
+  def eval_op(v1, op, nil) when op in [:<=, :<] and is_number(v1), do: false
+  def eval_op(nil, op, v2) when op in [:>=, :>] and is_number(v2), do: false
+  def eval_op(v1, :==, :empty) when is_list(v1) or is_binary(v1), do: v1 in [[], ""]
+  def eval_op(v1, :!=, :empty) when is_list(v1) or is_binary(v1), do: v1 not in [[], ""]
+  def eval_op(a, :==, b), do: a == b
+  def eval_op(a, :!=, b), do: a != b
+  def eval_op(a, :<, b), do: a < b
+  def eval_op(a, :<=, b), do: a <= b
+  def eval_op(a, :>, b), do: a > b
+  def eval_op(a, :>=, b), do: a >= b
+  def eval_op(a, op, b), do: apply(Kernel, op, [a, b])
 
   @doc """
   Evaluate a list of expressions combined with `or`, `and`
   """
   @spec eval(list, Context.t(), Keyword.t()) :: {boolean, Context.t()}
-  def eval(exps, context, opts \\ []) when is_list(exps) do
-    exps
-    |> Enum.chunk_every(2)
-    |> Enum.reverse()
-    |> Enum.reduce({nil, context}, fn
-      [exp, :bool_and], {acc, context} ->
-        {result, context} = do_eval(exp, context, opts)
-        {result and acc, context}
+  def eval(exps, context, opts \\ [])
 
-      [exp, :bool_or], {acc, context} ->
-        {result, context} = do_eval(exp, context, opts)
-        {result or acc, context}
+  def eval([], context, _opts), do: {nil, context}
+  def eval([exp], context, opts), do: do_eval(exp, context, opts)
 
-      [exp], {nil, context} ->
-        do_eval(exp, context, opts)
-    end)
+  # Liquid combines conditions from right to left. Evaluate both sides in
+  # that order so strict errors and calls to application matchers stay ordered.
+  def eval([exp, op | rest], context, opts) do
+    {right, context} = eval(rest, context, opts)
+    {left, context} = do_eval(exp, context, opts)
+
+    case op do
+      :bool_and -> {left and right, context}
+      :bool_or -> {left or right, context}
+    end
   end
 
   defp do_eval([arg1: v1, op: [op], arg2: v2], context, opts) do
     {:ok, v1, context} = get_argument(v1, context, opts)
     {:ok, v2, context} = get_argument(v2, context, opts)
-    {eval({v1, op, v2}), context}
+    {eval_op(v1, op, v2), context}
   end
 
   defp do_eval(value, context, opts) do
