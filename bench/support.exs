@@ -143,6 +143,8 @@ defmodule Bench.Compare do
 
     args = [~c"+S", ~c"1:1", ~c"+sbwt", ~c"none", ~c"-pa" | paths]
     {:ok, peer, _} = :peer.start_link(%{connection: :standard_io, args: args})
+    # Inherited ERL_FLAGS can override the command-line scheduler count.
+    :peer.call(peer, :erlang, :system_flag, [:schedulers_online, 1])
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:solid])
     :peer.call(peer, Code, :require_file, [__ENV__.file])
     peer
