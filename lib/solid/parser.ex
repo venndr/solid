@@ -28,7 +28,7 @@ defmodule Solid.Parser do
         mode: :normal,
         tags: tags,
         opts: opts,
-        patterns: compile_patterns()
+        patterns: :persistent_term.get({__MODULE__, :patterns})
       },
       [],
       []
@@ -43,7 +43,7 @@ defmodule Solid.Parser do
   end
 
   defp parse(context, acc, errors) do
-    case parse_liquid_entry(context) do
+    case parse_entry(context, true) do
       {:ok, result, context} ->
         acc = result ++ acc
         parse(context, acc, errors)
@@ -117,7 +117,9 @@ defmodule Solid.Parser do
           :ok
           | {:ok, [entry], ParserContext.t()}
           | {:error, binary, Lexer.loc(), ParserContext.t()}
-  def parse_liquid_entry(%ParserContext{mode: :normal} = context) do
+  def parse_liquid_entry(context), do: parse_entry(context, false)
+
+  defp parse_entry(%ParserContext{mode: :normal} = context, top_level) do
     case context.rest do
       "" ->
         :ok
@@ -129,7 +131,7 @@ defmodule Solid.Parser do
         tag(context)
 
       _ ->
-        case text(context) do
+        case text(context, top_level) do
           {:text, "", context} ->
             # discard empty text
             {:ok, [], context}
@@ -146,7 +148,7 @@ defmodule Solid.Parser do
     end
   end
 
-  def parse_liquid_entry(%ParserContext{mode: :liquid_tag, line: line, column: column} = context) do
+  defp parse_entry(%ParserContext{mode: :liquid_tag, line: line, column: column} = context, _) do
     case context.rest do
       "" ->
         {:error, "Liquid tag not terminated", %{line: context.line, column: context.column},
@@ -180,11 +182,16 @@ defmodule Solid.Parser do
   # single `:binary.match/2` and slice the whole run out with `binary_part/3`.
   # Whitespace immediately before a left-trimming delimiter (`{%-`/`{{-`) is
   # stripped; before a plain delimiter or end of input it is kept.
-  defp text(context) do
+  defp text(context, top_level) do
     rest = context.rest
     {delimiter_pattern, newline_pattern} = patterns(context)
 
     case :binary.match(rest, delimiter_pattern) do
+      # Only nested parsing and callers of parse_liquid_entry/1 consume
+      # the location after the last text node.
+      :nomatch when top_level ->
+        {:text, rest, %{context | rest: ""}}
+
       :nomatch ->
         {:text, rest, advance_text(%{context | rest: ""}, rest, byte_size(rest), newline_pattern)}
 
@@ -216,16 +223,21 @@ defmodule Solid.Parser do
     end
   end
 
-  # :binary.match/2 compiles list/binary patterns on every call, which shows up
-  # in parsing profiles; compile them once per parse and carry them in the
-  # ParserContext. Compiled patterns hold runtime references, so they cannot
-  # live in a module attribute.
-  defp compile_patterns do
-    {:binary.compile_pattern(["{{", "{%"]), :binary.compile_pattern("\n")}
+  # These patterns contain runtime references and cannot live in a module
+  # attribute. Compile them once when the module loads, including for partials.
+  @on_load :init_patterns
+  defp init_patterns do
+    key = {__MODULE__, :patterns}
+
+    if :persistent_term.get(key, nil) == nil do
+      patterns = {:binary.compile_pattern(["{{", "{%"]), :binary.compile_pattern("\n")}
+      :persistent_term.put(key, patterns)
+    end
+
+    :ok
   end
 
-  # Fallback for ParserContext structs built outside parse/2
-  defp patterns(%ParserContext{patterns: nil}), do: compile_patterns()
+  defp patterns(%ParserContext{patterns: nil}), do: :persistent_term.get({__MODULE__, :patterns})
   defp patterns(%ParserContext{patterns: patterns}), do: patterns
 
   @text_whitespace ~c" \f\r\t\v\n"

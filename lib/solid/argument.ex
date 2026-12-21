@@ -16,30 +16,22 @@ defmodule Solid.Argument do
 
   @spec parse(Lexer.tokens()) ::
           {:ok, t, Lexer.tokens()} | {:error, binary, Lexer.loc()}
-  def parse(tokens) do
-    case Literal.parse(tokens) do
-      {:ok, literal, rest} -> {:ok, literal, rest}
-      {:error, _, _} -> parse_range(tokens)
-    end
-  end
-
-  defp parse_range(tokens) do
+  def parse([{:open_round, meta} | _] = tokens) do
     case Solid.Range.parse(tokens) do
-      {:ok, range, rest} -> {:ok, range, rest}
-      {:error, _, _} -> parse_variable(tokens)
+      {:ok, _, _} = result -> result
+      {:error, _, _} -> {:error, "Argument expected", meta}
     end
   end
 
-  defp parse_variable(tokens) do
+  def parse([{type, _, _} | _] = tokens) when type in [:integer, :float],
+    do: Literal.parse(tokens)
+
+  def parse([{:string, _, _, _} | _] = tokens), do: Literal.parse(tokens)
+
+  def parse(tokens) do
     case Variable.parse(tokens) do
-      {:ok, var, rest} ->
-        {:ok, var, rest}
-
-      {:error, "Variable expected", meta} ->
-        {:error, "Argument expected", meta}
-
-      {:error, reason, meta} ->
-        {:error, reason, meta}
+      {:error, "Variable expected", meta} -> {:error, "Argument expected", meta}
+      result -> result
     end
   end
 
