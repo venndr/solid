@@ -40,7 +40,9 @@ defmodule Solid.Context do
   Possible scope values: :counter_vars, :vars or :iteration_vars
   """
   @spec get_in(t, Variable.t(), [scope], keyword) ::
-          {:ok, term, t} | {:error, {:not_found, [term()]}, t}
+          {:ok, term, t}
+          | {:error, {:not_found, [term()]}, t}
+          | {:error, {{:protocol_not_implemented, module}, [term()]}, t}
   def get_in(context, variable, scopes, opts \\ [])
 
   def get_in(context, %Variable{identifier: id, accesses: []}, scopes, _opts)
@@ -78,25 +80,47 @@ defmodule Solid.Context do
 
   @spec get_counter(t, [String.t()]) :: term | nil
   def get_counter(context, name) do
-    case context.matcher_module.match(context.counter_vars, name) do
+    case get_from_scope(context, :counter_vars, name) do
       {:ok, value} -> value
       {:error, :not_found} -> nil
     end
   end
 
-  defp cycle_slug(%Literal{value: value}), do: "l:#{value}"
+  # `blank` and `empty` read as `""`, so `cycle empty, 'a'` shares the state of `cycle '', 'a'`
+  defp cycle_slug(%Literal{value: %struct{}}) when struct in [Literal.Blank, Literal.Empty],
+    do: cycle_slug(%Literal{loc: nil, value: ""})
+
+  # `inspect/2` keeps apart values that print the same, such as `nil` and `''`, or `1` and `'1'`.
+  # Without the limits, long strings that start the same would share their state
+  defp cycle_slug(%Literal{value: value}),
+    do: "l:" <> inspect(value, limit: :infinity, printable_limit: :infinity)
 
   defp cycle_slug(%Variable{} = variable) do
     # Using inspect here to include Parser.Loc and ensure variables are always different because that's how liquid treats it
     "v:#{inspect(variable)}-" <> cycle_slug(variable.accesses)
   end
 
+  # Unlike a plain variable, a range is keyed on its text alone: two tags that both cycle
+  # over `(a..b)` share their state
+  defp cycle_slug(%Solid.Range{start: start, finish: finish}) do
+    "r:" <> range_bound_slug(start) <> ".." <> range_bound_slug(finish)
+  end
+
   defp cycle_slug(%AccessLiteral{value: value}), do: "al:#{value}"
   defp cycle_slug(%AccessVariable{variable: variable}), do: "av:#{variable}"
 
   defp cycle_slug(list) when is_list(list) do
-    Enum.map_join(list, ",", &cycle_slug/1)
+    list
+    |> Enum.map(&cycle_slug/1)
+    |> Enum.join(",")
   end
+
+  defp range_bound_slug(%Variable{original_name: name}), do: "v:" <> name
+
+  defp range_bound_slug(%Literal{value: %struct{}}) when struct in [Literal.Blank, Literal.Empty],
+    do: "l:"
+
+  defp range_bound_slug(%Literal{value: value}), do: "l:#{value}"
 
   @doc """
   Find the current value that `cycle` must return
@@ -142,35 +166,45 @@ defmodule Solid.Context do
   defp cycle_to_map([value | rest], index, acc),
     do: cycle_to_map(rest, index + 1, Map.put(acc, index, value))
 
+  defp get_from_scope(context, scope, variable)
+       when scope in [:vars, :counter_vars, :iteration_vars] do
+    data = Map.fetch!(context, scope)
+
+    # A scope is not a value the template can read properties of: `size` and
+    # `first` name a variable here, never the size or first entry of the scope.
+    # So a matcher is not asked about a name a plain-map scope lacks
+    if guarded_scope?(context, scope) and missing_root?(data, variable),
+      do: {:error, :not_found},
+      else: context.matcher_module.match(data, variable)
+  end
+
+  # `iteration_vars` and `vars` are built by Solid, always with string keys.
+  # `counter_vars` holds the render data, which a custom matcher may resolve
+  # in its own way (e.g. atom keys), so it is handed every name there
+  defp guarded_scope?(_context, scope) when scope in [:iteration_vars, :vars], do: true
+  defp guarded_scope?(context, :counter_vars), do: context.matcher_module == Solid.Matcher
+
+  defp missing_root?(data, [key | _]) when is_map(data) and not is_struct(data),
+    do: not Map.has_key?(data, key)
+
+  defp missing_root?(_data, _variable), do: false
+
   # Walk scopes in priority order, returning the first non-nil match. A nil
   # match only wins if no lower-priority scope holds a non-nil value.
-  defp get_from_scopes(scope, context, variable, :not_found)
-       when scope in [:vars, :iteration_vars, :counter_vars] do
-    Tuple.insert_at(
-      match_scope(context.matcher_module, Map.fetch!(context, scope), variable),
-      2,
-      context
-    )
-  end
+  defp get_from_scopes(scope, context, variable, :not_found) when is_atom(scope),
+    do: Tuple.insert_at(get_from_scope(context, scope, variable), 2, context)
 
   defp get_from_scopes([], context, variable, :not_found),
     do: {:error, {:not_found, variable}, context}
 
   defp get_from_scopes([], context, _variable, :nil_found), do: {:ok, nil, context}
 
-  defp get_from_scopes([scope | scopes], context, variable, found)
-       when scope in [:vars, :iteration_vars, :counter_vars] do
-    data = Map.fetch!(context, scope)
-
-    case match_scope(context.matcher_module, data, variable) do
+  defp get_from_scopes([scope | scopes], context, variable, found) do
+    case get_from_scope(context, scope, variable) do
       {:ok, nil} -> get_from_scopes(scopes, context, variable, :nil_found)
       {:ok, value} -> {:ok, value, context}
+      {:error, {:protocol_not_implemented, _} = reason} -> {:error, {reason, variable}, context}
       _error -> get_from_scopes(scopes, context, variable, found)
     end
   end
-
-  defp match_scope(Solid.Matcher, data, keys) when is_map(data) and not is_struct(data),
-    do: Solid.Matcher.Map.match(data, keys)
-
-  defp match_scope(matcher, data, keys), do: matcher.match(data, keys)
 end

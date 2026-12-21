@@ -4,6 +4,19 @@ defmodule Solid.Renderer do
   alias Solid.{Argument, BinaryCondition, Context, Object, Renderable, StandardFilter, Text}
   alias Solid.Tags.{BreakTag, ContinueTag, ForTag, IncludeTag, RenderTag}
 
+  # A single include comprising the entire template cannot reuse its own
+  # result. Nested renders, including loop bodies, still share their memo.
+  def render_root([{:include, name, argument, loc}], context, options) do
+    args = include_args(argument, context.vars, context, nil)
+    {result, context} = IncludeTag.render_partial(name, args, loc, context, options, :once)
+    {[List.wrap(result)], context}
+  catch
+    {exp, result, context} when exp in [:break_exp, :continue_exp] ->
+      throw({exp, [result], context})
+  end
+
+  def render_root(entries, context, options), do: render(entries, context, options)
+
   # Run prepared instructions and raw parse tree entries in the same pass.
   # Keep assigns outside the context until a tag or caller can observe them.
   @spec render(list(), Context.t(), keyword()) :: {iolist(), Context.t()}
@@ -11,6 +24,12 @@ defmodule Solid.Renderer do
     {output, vars, context} = run(entries, context.vars, context, nil, options, [])
     {output, put_vars(context, vars)}
   end
+
+  @compile {:inline, include_args: 4}
+  defp include_args(nil, _, _, _), do: %{}
+
+  defp include_args({key, expr}, vars, context, binding),
+    do: %{key => value(expr, vars, context, binding)}
 
   # A for tag enters with the current assigns already in the context.
   def lookup_variable(lookup, context), do: value(lookup, context.vars, context, nil)
@@ -73,6 +92,17 @@ defmodule Solid.Renderer do
   defp run([], vars, context, _binding, _opts, [_] = acc), do: {acc, vars, context}
   defp run([], vars, context, _binding, _opts, acc), do: {:lists.reverse(acc), vars, context}
 
+  defp run([text], vars, context, _binding, _opts, acc) when is_binary(text),
+    do: {:lists.reverse(acc, [text]), vars, context}
+
+  # Consume a text and lookup pair together. There are no filter errors
+  # to trap for a simple variable.
+  defp run([text, {:out, {:get, _, _} = expr} | rest], vars, context, binding, opts, acc)
+       when is_binary(text) do
+    value = value(expr, vars, context, binding)
+    run(rest, vars, context, binding, opts, [Argument.stringify!(value), text | acc])
+  end
+
   defp run([text | rest], vars, context, binding, opts, acc) when is_binary(text) do
     run(rest, vars, context, binding, opts, [text | acc])
   end
@@ -86,12 +116,11 @@ defmodule Solid.Renderer do
     run(rest, vars, context, binding, opts, [output | acc])
   end
 
-  defp run([{:counter, op, key} | rest], vars, context, binding, opts, acc) do
-    value = read(context.counter_vars, key) || 0
-    {out, next} = if op == :increment, do: {value, value + 1}, else: {value - 1, value - 1}
-    context = %{context | counter_vars: Map.put(context.counter_vars, key, next)}
-    text = if is_integer(out), do: Integer.to_string(out), else: to_string(out)
-    run(rest, vars, context, binding, opts, [[text] | acc])
+  defp run([{:counter, op, key, loc} | rest], vars, context, binding, opts, acc) do
+    {output, context} =
+      Solid.Tags.CounterTag.count(op, key, read(context.counter_vars, key) || 0, loc, context)
+
+    run(rest, vars, context, binding, opts, [output | acc])
   end
 
   defp run([%BreakTag{} | _], vars, context, _, _, acc),
@@ -100,12 +129,22 @@ defmodule Solid.Renderer do
   defp run([%ContinueTag{} | _], vars, context, _, _, acc),
     do: throw({:continue_exp, :lists.reverse([[] | acc]), put_vars(context, vars)})
 
+  # A lookup without filters cannot signal a filter error.
+  defp run([{:out, {:get, _, _} = expr} | rest], vars, context, binding, opts, acc) do
+    value = value(expr, vars, context, binding)
+    run(rest, vars, context, binding, opts, [Argument.stringify!(value) | acc])
+  end
+
   defp run([{operation, expr} | rest], vars, context, binding, opts, acc)
        when operation in [:out, :echo] or elem(operation, 0) == :set do
     try do
       value(expr, vars, context, binding)
     catch
+      {:filter_error, error} when elem(operation, 0) == :set ->
+        run(rest, vars, Context.put_errors(context, error), binding, opts, [[] | acc])
+
       {:filter_error, error} ->
+        error = %{error | loc: Solid.Parser.filter_location(error.loc)}
         context = Context.put_errors(context, error)
         emit(operation, Exception.message(error), rest, vars, context, binding, opts, acc)
     else
@@ -122,11 +161,7 @@ defmodule Solid.Renderer do
       try do
         case entry do
           {:include, name, argument, loc} ->
-            args =
-              case argument do
-                nil -> %{}
-                {key, expr} -> %{key => value(expr, vars, context, binding)}
-              end
+            args = include_args(argument, vars, context, binding)
 
             {result, context} =
               IncludeTag.render_partial(name, args, loc, put_vars(context, vars), opts)
@@ -230,6 +265,20 @@ defmodule Solid.Renderer do
   defp value({:get, "parent", path}, _, context, :include),
     do: access(context.counter_vars, path)
 
+  defp value({:get, key, []}, args, context, :include)
+       when not is_map_key(context.iteration_vars, key) and not is_map_key(context.vars, key) and
+              not is_map_key(args, key) and is_binary(:erlang.map_get(key, context.counter_vars)),
+       do: :erlang.map_get(key, context.counter_vars)
+
+  defp value({:get, key, [field] = path}, args, context, :include)
+       when not is_map_key(context.iteration_vars, key) and not is_map_key(context.vars, key) do
+    case args do
+      %{^key => %{^field => result} = item} when not is_struct(item) and plain(result) -> result
+      %{^key => item} -> access(item, path)
+      _ -> fetch(context.counter_vars, key, path)
+    end
+  end
+
   defp value({:get, key, path}, args, context, :include) do
     cond do
       is_map_key(context.iteration_vars, key) ->
@@ -296,14 +345,14 @@ defmodule Solid.Renderer do
       UndefinedFunctionError ->
         throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
 
-      ArgumentError ->
-        v
+      e in ArgumentError ->
+        throw({:filter_error, %Solid.ArgumentError{message: Exception.message(e), loc: loc}})
     end
   end
 
   defp value({:call, fun, loc, input, arg}, vars, context, binding) do
-    v = value(input, vars, context, binding)
-    a = value(arg, vars, context, binding)
+    v = if is_tuple(input), do: value(input, vars, context, binding), else: input
+    a = if is_tuple(arg), do: value(arg, vars, context, binding), else: arg
     binary_filter(fun, loc, v, a)
   end
 
@@ -321,12 +370,13 @@ defmodule Solid.Renderer do
       UndefinedFunctionError ->
         throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
 
-      ArgumentError ->
-        v
+      e in ArgumentError ->
+        throw({:filter_error, %Solid.ArgumentError{message: Exception.message(e), loc: loc}})
     end
   end
 
   @compile {:inline, binary_filter: 4}
+  defp binary_filter({:default, _}, _, a, _) when is_binary(a) and a != "", do: a
   defp binary_filter({:append, _}, _, a, b) when is_binary(a) and is_binary(b), do: a <> b
   defp binary_filter({:prepend, _}, _, a, b) when is_binary(a) and is_binary(b), do: b <> a
   defp binary_filter({:plus, _}, _, a, b) when is_integer(a) and is_integer(b), do: a + b
@@ -345,8 +395,8 @@ defmodule Solid.Renderer do
     UndefinedFunctionError ->
       throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
 
-    ArgumentError ->
-      a
+    e in ArgumentError ->
+      throw({:filter_error, %Solid.ArgumentError{message: Exception.message(e), loc: loc}})
   end
 
   # Check the whole path at each scope: a missing or nil field can fall
@@ -360,16 +410,41 @@ defmodule Solid.Renderer do
     end
   end
 
+  # A missing implementation stops the search. Only a genuine miss or a
+  # nil match may expose a binding in the next scope.
   defp lookup_item(item, key, keys, vars, context) do
-    with nil <- access(item, keys),
-         nil <- fetch(vars, key, keys),
-         do: fetch(context.counter_vars, key, keys)
+    case scoped(item, keys) do
+      :next -> lookup_vars(key, keys, vars, context)
+      {:ok, value} -> value
+    end
   end
 
   defp lookup(key, keys, vars, context) do
-    with nil <- fetch(context.iteration_vars, key, keys),
-         nil <- fetch(vars, key, keys) do
-      fetch(context.counter_vars, key, keys)
+    case context.iteration_vars do
+      %{^key => item} -> lookup_item(item, key, keys, vars, context)
+      _ -> lookup_vars(key, keys, vars, context)
+    end
+  end
+
+  defp lookup_vars(key, keys, vars, context) do
+    case vars do
+      %{^key => item} ->
+        case scoped(item, keys) do
+          :next -> fetch(context.counter_vars, key, keys)
+          {:ok, value} -> value
+        end
+
+      _ ->
+        fetch(context.counter_vars, key, keys)
+    end
+  end
+
+  defp scoped(item, keys) do
+    case Solid.Matcher.match(item, keys) do
+      {:ok, nil} -> :next
+      {:ok, value} -> {:ok, value}
+      {:error, {:protocol_not_implemented, _}} -> {:ok, nil}
+      _ -> :next
     end
   end
 
@@ -379,6 +454,8 @@ defmodule Solid.Renderer do
       _ -> nil
     end
   end
+
+  defp access([first | _], [0]) when plain(first), do: first
 
   defp access(value, []) when plain(value), do: value
 

@@ -9,6 +9,7 @@ defmodule Solid do
   @type errors :: [error]
   @type error ::
           Solid.UndefinedVariableError.t()
+          | Solid.MatcherNotImplementedError.t()
           | Solid.UndefinedFilterError.t()
           | Solid.ArgumentError.t()
           | Solid.WrongFilterArityError.t()
@@ -158,7 +159,10 @@ defmodule Solid do
 
   - `strict_filters`: if `true`, it collects an error when a filter is referenced in the template, but not built-in or provided via `custom_filters`
 
-  - `matcher_module`: a module to replace `Solid.Matcher` when resolving variables.
+  - `matcher_module`: a module to replace `Solid.Matcher` when resolving variables. It is called
+  with the scope a variable is looked up in and the variable's full path. It is asked about a loop
+  or `assign`ed variable only when that scope holds the name, and about every name in the render
+  data. See the README for an example.
 
   ## Example
 
@@ -175,17 +179,10 @@ defmodule Solid do
     {:ok, [text], []}
   end
 
-  def render(%Template{tags: tags} = template, data, options) do
+  def render(%Template{} = template, data, options) do
     {matcher, options} = render_options(options)
-
-    context =
-      case data do
-        %Context{} -> %{data | matcher_module: matcher, tags: tags, partials: nil}
-        _ -> %Context{counter_vars: data, matcher_module: matcher, tags: tags}
-      end
-
-    {entries, context} = RenderPlan.select(template, context, options)
-    {result, context} = Renderer.render(entries, context, options)
+    {entries, context} = RenderPlan.start(template, data, matcher, options)
+    {result, context} = Renderer.render_root(entries, context, options)
 
     process_result(result, context, options)
   catch
@@ -197,6 +194,7 @@ defmodule Solid do
     Renderer.render(List.wrap(text), context, options)
   end
 
+  @compile {:inline, render_options: 1, default_filters: 1, process_result: 3}
   # Resolve the caller's options once, including for any nested partials.
   defp render_options([]), do: {Solid.Matcher, default_filters([])}
   defp render_options([{:file_system, _}] = opts), do: {Solid.Matcher, default_filters(opts)}
@@ -207,7 +205,10 @@ defmodule Solid do
   end
 
   defp default_filters(opts) do
-    [{:custom_filters, Application.get_env(:solid, :custom_filters, Solid.StandardFilter)} | opts]
+    [
+      {:custom_filters, :application.get_env(:solid, :custom_filters, Solid.StandardFilter)}
+      | opts
+    ]
   end
 
   defp process_result(result, %{errors: []}, _options), do: {:ok, result, []}
@@ -221,7 +222,13 @@ defmodule Solid do
   end
 
   defp strict_errors?(errors, options) do
-    variable_errors? = Enum.any?(errors, &match?(%Solid.UndefinedVariableError{}, &1))
+    variable_errors? =
+      Enum.any?(errors, fn
+        %Solid.UndefinedVariableError{} -> true
+        %Solid.MatcherNotImplementedError{} -> true
+        _ -> false
+      end)
+
     filter_errors? = Enum.any?(errors, &match?(%Solid.UndefinedFilterError{}, &1))
 
     (options[:strict_variables] == true && variable_errors?) ||

@@ -79,7 +79,7 @@ defmodule Solid.Tags.RenderTag do
   defp template(tokens) do
     case tokens do
       [{:string, _meta, value, _quotes} | rest] -> {:ok, value, rest}
-      _ -> {:error, "Expected template name as a quoted string", tokens}
+      _ -> {:error, "Expected template name as a quoted string", Parser.meta_head(tokens)}
     end
   end
 
@@ -103,8 +103,8 @@ defmodule Solid.Tags.RenderTag do
         {rows, {context, _}} =
           Enum.map_reduce(value, {context, 0}, fn item, {context, index} ->
             inner = %Context{
-              vars: %{destination => item},
-              iteration_vars: %{"forloop" => build_forloop_map(index, count)}
+              # A loop in the partial must not inherit this as its parentloop.
+              vars: Map.put(%{"forloop" => build_forloop_map(index, count)}, destination, item)
             }
 
             {row, context} = Partial.render(template, inner, context, options)

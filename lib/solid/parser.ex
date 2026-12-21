@@ -33,48 +33,24 @@ defmodule Solid.Parser do
     }
   end
 
-  # While rendering a partial, text and simple objects can go straight
-  # into the plan. Carry the source position separately and only construct
-  # a parser context if we have to resume the regular parser at another entry.
+  # Successful simple interpolations can be compiled with just a byte
+  # offset. Compute line and column when an error needs a location or the
+  # remaining source needs the full grammar.
   @doc false
-  def parse_partial(text, output) do
-    parse_partial(text, 1, 1, :persistent_term.get({__MODULE__, :patterns}), output, [])
+  def filter_location({source, offset}) do
+    {_, newlines} = :persistent_term.get({__MODULE__, :patterns})
+    {line, column} = advance_text(1, 1, binary_part(source, 0, offset), offset, newlines)
+    %Loc{line: line, column: column}
   end
 
-  defp parse_partial("", _, _, _, _, acc), do: {:ok, acc, []}
+  def filter_location(loc), do: loc
 
-  defp parse_partial("{%" <> _ = text, line, col, patterns, _, acc),
-    do: parse_rest(text, line, col, patterns, acc)
-
-  defp parse_partial("{{" <> _ = text, line, col, patterns, output, acc) do
-    with {:ok, tokens, rest, next_line, next_col} <- Lexer.tokenize_object(text, line, col),
-         {:out, _} = entry <- output.(tokens) do
-      parse_partial(rest, next_line, next_col, patterns, output, [entry | acc])
-    else
-      _ -> parse_rest(text, line, col, patterns, acc)
-    end
+  @doc false
+  def parse_remainder(source, rest) do
+    source |> context([]) |> skip(byte_size(source) - byte_size(rest)) |> parse([], [])
   end
 
-  defp parse_partial(text, line, col, patterns, output, acc) do
-    case split_text(text, line, col, patterns, true) do
-      {"", rest, line, col} -> parse_partial(rest, line, col, patterns, output, acc)
-      {text, rest, line, col} -> parse_partial(rest, line, col, patterns, output, [text | acc])
-    end
-  end
-
-  defp parse_rest(text, line, col, patterns, acc) do
-    context = %ParserContext{
-      rest: text,
-      line: line,
-      column: col,
-      mode: :normal,
-      patterns: patterns
-    }
-
-    with {:ok, tree} <- parse(context, [], []), do: {:ok, acc, tree}
-  end
-
-  defp parse(%ParserContext{rest: ""}, acc, errors) do
+  defp parse(%ParserContext{rest: "", mode: :normal}, acc, errors) do
     case {acc, errors} do
       {acc, []} -> {:ok, Enum.reverse(acc)}
       {_, errors} -> {:error, Enum.reverse(errors)}
@@ -107,7 +83,7 @@ defmodule Solid.Parser do
       {% if true % } Text {{ object }} {% endif %}
 
   using `parse_until(context, "endif", "Expected endif")` will parse every liquid entry
-  until an `endif` tag is found, the end of the template is reached or a parsing error occured.
+  until an `endif` tag is found, the end of the template is reached or a parsing error occurred.
 
   If one of the tags is found return what was parsed until such tag was found
   If none of the tags are found, returns the error tuple with the `reason`
@@ -136,6 +112,15 @@ defmodule Solid.Parser do
       _ ->
         case parse_liquid_entry(context) do
           :ok ->
+            {:error, reason, %{line: context.line, column: context.column}}
+
+          # A block opened inside a `{% liquid %}` tag must close before that
+          # tag ends. Not allowed:
+          #
+          # {% liquid if true %}
+          # {% liquid endif %}
+          {:ok, _result, %ParserContext{mode: :normal} = context}
+          when expected_mode == :liquid_tag ->
             {:error, reason, %{line: context.line, column: context.column}}
 
           {:ok, result, context} ->
@@ -191,10 +176,13 @@ defmodule Solid.Parser do
     case context.rest do
       "" ->
         {:error, "Liquid tag not terminated", %{line: context.line, column: context.column},
-         context}
+         %{context | mode: :normal}}
 
       _ ->
         case Lexer.tokenize_tag_start(context) do
+          {:ok, "liquid", context} ->
+            nested_liquid_tag(context)
+
           {:ok, tag_name, context} ->
             loc = %Loc{line: line, column: column}
 
@@ -204,6 +192,15 @@ defmodule Solid.Parser do
 
               {:error, reason, loc} ->
                 {:error, reason, loc, context}
+
+              # The input ended inside the tag, so the liquid tag can't end either
+              {:error, "Tag or Object not properly terminated" = reason, rest, loc} ->
+                {:error, reason, loc,
+                 %{context | rest: rest, line: loc[:line], column: loc[:column], mode: :normal}}
+
+              {:error, reason, rest, loc} ->
+                {:error, reason, loc,
+                 %{context | rest: rest, line: loc[:line], column: loc[:column]}}
             end
 
           {:end_liquid_tag, context} ->
@@ -214,6 +211,61 @@ defmodule Solid.Parser do
         end
     end
   end
+
+  @line_whitespace ~c" \f\r\t\v"
+
+  # A `liquid` line inside a `{% liquid %}` tag. Its body is the rest of the
+  # line, so it holds at most one tag, and that tag must end on the same line:
+  #
+  #     {% liquid
+  #       liquid echo 'a'
+  #       liquid
+  #     %}
+  #
+  # A block tag such as `liquid if true` can't be closed on its own line, so it
+  # is an error.
+  defp nested_liquid_tag(%ParserContext{line: line, column: column} = context) do
+    loc = %{line: line, column: column - byte_size("liquid")}
+    context = skip(context, leading_line_whitespace(context.rest, 0))
+
+    case context.rest do
+      # Bare `liquid`: nothing to parse
+      <<"\n", _::binary>> ->
+        {:ok, [], skip(context, 1)}
+
+      # Bare `liquid` before the end of the outer tag, which the next entry handles
+      <<"%}", _::binary>> ->
+        {:ok, [], context}
+
+      <<"-%}", _::binary>> ->
+        {:ok, [], context}
+
+      _ ->
+        case parse_liquid_entry(context) do
+          {:ok, entries, new_context} ->
+            if ends_on_line?(new_context, line) do
+              {:ok, entries, new_context}
+            else
+              {:error, "Tags inside a nested liquid tag must end on the same line", loc,
+               new_context}
+            end
+
+          other ->
+            other
+        end
+    end
+  end
+
+  defp leading_line_whitespace(<<c, rest::binary>>, count) when c in @line_whitespace,
+    do: leading_line_whitespace(rest, count + 1)
+
+  defp leading_line_whitespace(_rest, count), do: count
+
+  # The tag stopped before the outer `%}` on the same line, or consumed the
+  # newline that ends the line
+  defp ends_on_line?(%ParserContext{line: line}, line), do: true
+  defp ends_on_line?(%ParserContext{line: new_line, column: 1}, line), do: new_line == line + 1
+  defp ends_on_line?(_context, _line), do: false
 
   # Consume plain text up to the next `{{`/`{%` delimiter (or end of input).
   #
@@ -252,6 +304,18 @@ defmodule Solid.Parser do
         {line, column} = advance_text(line, column, chunk, pos, newline_pattern)
         {text, new_rest, line, column}
     end
+  end
+
+  @doc false
+  # Move the context past the first `size` bytes of its rest, keeping line and
+  # column in sync. Used by tags that skip their body without parsing it
+  @spec skip(ParserContext.t(), non_neg_integer) :: ParserContext.t()
+  def skip(%ParserContext{rest: rest} = context, size) do
+    {_delimiter_pattern, newline_pattern} = patterns(context)
+    chunk = binary_part(rest, 0, size)
+    new_rest = binary_part(rest, size, byte_size(rest) - size)
+    {line, column} = advance_text(context.line, context.column, chunk, size, newline_pattern)
+    %{context | rest: new_rest, line: line, column: column}
   end
 
   # Advance line/column past a fully-consumed `chunk` of `size` bytes. Every byte
@@ -331,11 +395,18 @@ defmodule Solid.Parser do
   @spec remove_blank_text_if_blank_body(parse_tree) :: parse_tree
   def remove_blank_text_if_blank_body(entries) do
     if Solid.Block.blank?(entries) do
-      Enum.reject(entries, &match?(%Solid.Text{}, &1))
+      remove_text(entries)
     else
       entries
     end
   end
+
+  @doc """
+  Remove every `Solid.Text` entry. Used by block tags once they know that all
+  their bodies are blank (see `Solid.Block`)
+  """
+  @spec remove_text(parse_tree) :: parse_tree
+  def remove_text(entries), do: Enum.reject(entries, &match?(%Solid.Text{}, &1))
 
   defp object(context) do
     case Lexer.tokenize_object(context) do

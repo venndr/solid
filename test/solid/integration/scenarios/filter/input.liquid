@@ -2,6 +2,26 @@ compact
 
 {{words | compact | join}}
 {{ '123' | compact | first }}
+{{ nested_array | compact | size }}
+{{ var_nil | compact | size }}
+{{ post | compact | size }}
+{{ (1..3) | compact | join: ',' }}
+{{ hashes | compact: 'a' | map: 'a' | join: ',' }}
+{{ post | compact: 'title' | size }}
+{{ post | compact: 'x' | size }}
+{{ items_with_nil | compact: 'x' }}|{{ items_with_nil | compact: 'x' | size }}
+{{ string | compact: 'str' | join: ',' }}|{{ string | compact: 'k' | size }}
+{{ array | compact: 'a' | join: ',' }}|{{ array | compact: 0 | join: ',' }}
+{{ my_array | compact: 0 | join: ',' }}
+{{ my_array | compact: 'k' }}
+{{ my_floats | compact: 'k' }}|{{ my_floats | compact: 'k' | size }}
+{{ var_nil | compact: 'k' }}|{{ var_nil | compact: 'k' | size }}
+{{ var_false | compact: 'k' }}|{{ var_false | compact: 'k' | size }}
+{{ var_empty_array | compact: 'k' | size }}
+{{ words | compact: var_nil | join }}
+{{ mixed_types | compact: 'k' }}
+{{ hashes | compact: k: 1 | size }}
+{{ my_array | compact: k: 1 }}
 
 { "hashes" : [{ "a" : "A" }, { "a" : null }, { "a" : "C "}] }
 
@@ -98,6 +118,7 @@ last
 {{ string | last }}
 {{ does_not_exist | last }}
 {{ (1..3) | last }}
+{{ things | last }}
 
 floor
 
@@ -223,6 +244,10 @@ round
 {{ 5.666 | round: 1.2 }}
 {{ 183.357 | round: '2' }}
 {{ 183 | round: '2' }}
+{{ 1.2345 | round: ' 2 ' }}
+{{ '1.2345' | round: ' 2abc' }}
+{{ 1234 | round: ' -2 ' }}
+{{ 1.2345 | round: ' ' }}
 {{ '183.357' | round: '2' }}
 {{ 10 | round }}
 {{ 10 | round: 2 }}
@@ -269,6 +294,9 @@ replace
 {{ unknown | replace: "rain", "unknown" }}
 {{ (1..5) | replace: 1, "one" }}
 {{ 1 | replace: (1..5), "range" }}
+{{ var_empty_hash | replace: "{", "<" }}
+{{ things | replace: "=>", ":" }}
+{{ var_empty_hash | append: "!" }}
 {% # {{ post | replace: 'T', 't' | join: '#' }} %}
 
 remove
@@ -309,8 +337,25 @@ split
 {{ '' | split: "," | join: '#'}}
 {{ ' a bc ' | split: "" | join: '#'}}
 {{ ' a bc ' | split: " " | join: '#'}}
+{{ "a b
+c" | split: " " | join: '#'}}
+{{ whitespace_string | split: " " | join: '#'}}
+{{ whitespace_string | split: " " | size }}
+{{ whitespace_string | split: "  " | join: '#'}}
+{{ whitespace_string | split: "
+" | join: '#'}}
+{{ "  " | split: " " | size }}
+{{ 56 | split: ' ' | first }}
+{% assign space = " " %}{{ "a b
+c" | split: space | join: '#'}}
 {{ fruits | split: ", " | reverse | join: ", " }}
 {{ fruits | split: "," |  size }}
+{{ "a,,b" | split: "," | join: "-" }}|{{ "a,,b" | split: "," | size }}
+{{ ",a" | split: "," | join: "-" }}|{{ ",,a,," | split: "," | join: "-" }}|{{ ",,a,," | split: "," | size }}
+{{ "a,b,," | split: "," | size }}|{{ "," | split: "," | size }}|{{ ",," | split: "," | size }}|{{ " , " | split: "," | join: "-" }}
+{{ "a::b::::c::" | split: "::" | join: "-" }}|{{ "a1b11c" | split: 1 | join: "-" }}|{{ "a  b" | split: "  " | join: "-" }}
+{{ "héllo" | split: "" | join: "-" }}|{{ "abc" | split: nil | join: "-" }}|{{ 12 | split: "" | join: "-" }}|{{ nil | split: "," | size }}
+{% assign parts = ",a,,b," | split: "," %}{% for p in parts %}<{{ p }}>{% endfor %}
 {{ "Ground control to Major Tom." | size }}
 {{ fruits | split: ", " | sort | join: ", " }}
 {{ fruits | split: ", " | sort_natural | join: ", " }}
@@ -345,6 +390,14 @@ slice
 {{ "Liquid" | slice: 2.1, 5.1 }}
 {{ "Liquid" | slice: -3, 2 }}
 {{ "Liquid" | slice: -2, -1 }}
+{{ "Liquid" | slice: -6, 2 }}
+{{ "Liquid" | slice: -7 }}
+{{ "Liquid" | slice: -7, 2 }}
+{{ "Liquid" | slice: -7, 99 }}
+{{ "" | slice: -1 }}
+{{ 12 | slice: -3 }}
+{{ (1..3) | slice: -4, 2 }}
+{{ (1..3) | slice: -5, 2 }}
 
 {{ "Liquid" | slice: "2" }}
 {{ "Liquid" | slice: "-2" }}
@@ -353,9 +406,16 @@ slice
 {{ "Liquid" | slice: unknown }}
 {{ "Liquid" | slice: unknown, unknown }}
 {{ "Liquid" | slice: "foo", "bar" }}
+{{ "Liquid" | slice: " 1 " }}
+{{ "Liquid" | slice: " -3 ", " 2 " }}
+{{ "Liquid" | slice: "1 2" }}
+{{ "Liquid" | slice: " " }}
 
 {{ my_array | slice: 1, 2 | join: "," }}
 {{ array | slice: 1, 2 | join: "," }}
+{{ my_array | slice: -3, 2 | join: "," }}
+{{ my_array | slice: -4 }}
+{{ my_array | slice: -4, 99 | size }}
 
 {{ unknown | slice: 1, 2 | join: "," }}
 {{ 1000 | slice: 1, 2 | join: "," }}
@@ -378,6 +438,14 @@ truncate
 {{ "Ground control to Major Tom." | truncate: "20", "..." }}
 {{ "Ground control to Major Tom." | truncate: "20", blank }}
 {{ "Ground control to Major Tom." | truncate: "20", array }}
+{{ "Ground control to Major Tom." | truncate: " 7 " }}
+{{ "Ground control to Major Tom." | truncate: " 7.5 " }}
+{{ "Ground control to Major Tom." | truncate: -4 }}
+{{ "" | truncate: -4 }}
+{{ nil | truncate: -4 }}
+{{ unknown | truncate: -4, "text" }}
+{{ nil | truncate: "foo" }}
+{% assign t = nil | truncate: 5 %}{% if t %}set{% else %}nil{% endif %}
 {{ 1000 | truncate: 20 }}
 {{ 1000.0 | truncate: 20 }}
 {{ blank | truncate: 20 }}
@@ -399,6 +467,8 @@ truncatewords
 {{ "Ground control to Major Tom." | truncatewords: 10 }}
 {{ "Ground control to Major Tom." | truncatewords: 10, blank }}
 {{ "Ground control to Major Tom." | truncatewords: 10, array }}
+{{ "Ground control to Major Tom." | truncatewords: " 2 " }}
+{{ "Ground control to Major Tom." | truncatewords: " 2abc " }}
 {{ "Ground control to
 Major Tom" | truncatewords: 3 }}
 {{ empty_string | truncatewords: 3, "" }}
@@ -417,7 +487,12 @@ uniq
 {{ my_array | uniq | join: '-' }}
 {{ array | uniq | join: '-' }}
 {{ (1..5) | uniq | join: '-' }}
+{{ things | uniq | join: '-' }}
 {{ fruits | split: ","| uniq | join: ", " }}
+{{ dupes | uniq: 'k' | map: 'i' | join: ',' }}
+{{ truthy_rows | uniq: 'x' | map: 'i' | join: ',' }}
+{{ items_with_nil | uniq: 'x' }}
+{{ fruits | uniq: 'x' | size }}
 
 date
 
@@ -425,6 +500,17 @@ date
 {{ 946684800 | date: "%Y" }}
 {{ "now" | date: "%Y-%m-%d %H:%M" }}
 {{ "invalid-date" | date: "%Y" }}
+{{ 0 | date: "%010d|%_5d|%-10A" }} {{ 0 | date: "%1000Y" | size }}
+{{ 0 | date: "%99999999Y" }} {{ 0 | date: "%_99999999d" }} {{ 0 | date: "%2147483647Y" }}
+{{ 0 | date: "%1000d" | size }} {{ 0 | date: "%_1000A" | size }} {{ 0 | date: "%1000Y%1000d" | size }} {{ 0 | date: "%_1000d" | slice: 995, 5 }}|
+{{ 0 | date: "%-1000d" }} {{ 0 | date: "x%-1000dx" }} {{ 0 | date: "%01000d" | size }} {{ 0 | date: "%%1001d" }} {{ 0 | date: "%%%1000d" | size }}
+{{ 0 | date: "%4718593Y" }} {{ 0 | date: "a%5242880Y" }}
+{{ "2024-01-01 09:00:00" | date: "%k|%l|%-k|%0l|%_k|%5k|%05l|%%k|%%%k" }}
+{{ "2024-01-01 21:00:00" | date: "%k|%l" }} {{ "2024-01-01 00:00:00" | date: "%k|%l" }}
+{{ "2021-01-03 09:05:00.012345 +00:00" | date: "%N|%L|%1N|%3N|%6L|%12N|%-N|%_3N|%03N|%%N|%%%L" }}
+{{ "2021-01-03 09:05:00 +00:00" | date: "%N|%L" }}
+{{ "2024-12-30" | date: "%V %G %g" }} {{ "2021-01-01" | date: "%V %G %g" }} {{ "2005-01-03" | date: "%V %G %g" }}
+{{ "2005-01-03" | date: "%-V|%_V|%4V|%_4V|%-4V|%6G|%_6G|%-6G|%-g|%_g|%4g|%%V" }}
 
 modulo
 
@@ -457,6 +543,9 @@ base64
 
 {{ "one two three" | base64_encode }}
 {{ 1 | base64_encode }}
+{{ post | base64_encode }}
+{{ var_empty_hash | base64_encode }}
+{{ (1..3) | base64_encode }}
 
 {{ "b25lIHR3byB0aHJlZQ==" | base64_decode }}
 {{ unknown | base64_decode }}
@@ -465,6 +554,9 @@ base64
 
 {{ "https://github.com/edgurgel/solid" | base64_url_safe_encode }}
 {{ 1 | base64_url_safe_encode }}
+{{ post | base64_url_safe_encode }}
+{{ var_empty_hash | base64_url_safe_encode }}
+{{ (1..3) | base64_url_safe_encode }}
 
 {{ "aHR0cHM6Ly9naXRodWIuY29tL2VkZ3VyZ2VsL3NvbGlk" | base64_url_safe_decode }}
 {{ unknown | base64_url_safe_decode }}
@@ -489,6 +581,7 @@ default
 {{ false | default }}
 {% # {{ false | default: allow_false: true }} %}
 {{ empty | default: bar }}
+{{ var_nil | default: "a", "b" }}|{{ false | default: "a", "b" }}|{{ "" | default: "a", 1 }}|{{ "z" | default: "a", nil }}
 
 at_least
 
@@ -546,6 +639,30 @@ map
 {{ 'not a list' | map: 'title' | join: ', ' }}
 {{ (0..5) | map: 'title' | join: ', ' }}
 {{ weird_posts | map: 'title' | join: '#' }}
+{{ post | map: 'title' | size }}
+{{ float | map: 'title' }}|{{ float | map: 'title' | size }}
+{{ var_nil | map: 'title' }}|{{ var_nil | map: 'title' | size }}
+{{ var_false | map: 'title' }}|{{ var_false | map: 'title' | size }}
+{{ string | map: 'str' }}|{{ string | map: 'x' }}|{{ array | map: 0 | join: ',' }}
+{{ words | map: 'a' | join: ',' }}
+{{ my_array | map: 0 | join: ',' }}
+{{ items_with_nil | map: 'i' | join: ',' }}
+{{ my_array | map: k: 1 }}
+{{ (1..2) | map: k: 1 }}
+{{ float | map: k: 1 }}
+{{ var_nil | map: k: 1 }}
+{{ hashes | map: k: 1 | size }}
+{{ post | map: k: 1 | size }}
+{{ string | map: k: 1 }}
+{{ array | map: k: 1 }}
+{{ my_array | map: k: 'a' }}
+{{ my_array | map: k: 1.5 }}
+{{ my_array | map: k: var_nil }}
+{{ my_array | map: k: my_array }}
+{{ my_array | map: k: post }}
+{{ my_array | map: var_nil }}
+{{ array | map: var_nil }}
+{{ hashes | map: var_nil | size }}
 
 where
 
@@ -561,6 +678,62 @@ where
 {{ post | where: unknown, unknown | map: 'title' }}
 {{ post | where: "title", unknown | map: 'title' }}
 {{ posts | where: "title", unknown | map: 'title' }}
+{{ truthy_rows | where: 'x' | map: 'i' | join: ',' }}
+{{ truthy_rows | where: 'x', nil | map: 'i' | join: ',' }}
+{{ truthy_rows | where: 'x', unknown | map: 'i' | join: ',' }}
+{{ truthy_rows | where: 'x', false | map: 'i' | join: ',' }}
+{{ truthy_rows | where: 'x', true | map: 'i' | join: ',' }}
+{{ truthy_rows | where: 'x', 0 | map: 'i' | join: ',' }}
+{{ truthy_rows | where: 'y' | size }}
+{{ hashes | where: 'a' | map: 'a' | join: ',' }}
+{% assign filtered = truthy_rows | where: 'x' %}{% for row in filtered %}{{ row.i }};{% endfor %}
+
+reject
+
+{{ items | reject: 'k' | map: 'i' | join: ',' }}
+{{ items | reject: 'k', 'b' | map: 'i' | join: ',' }}
+{{ truthy_rows | reject: 'x' | map: 'i' | join: ',' }}
+{{ truthy_rows | reject: 'x', nil | map: 'i' | join: ',' }}
+{{ truthy_rows | reject: 'x', false | map: 'i' | join: ',' }}
+{{ posts | reject: 'title' | size }}
+{{ fruits | reject: 'plum' | size }}
+{{ fruits | reject: 'kiwi' | size }}
+{{ items_with_nil | reject: 'x' }}
+{{ unknown | reject: 'x' | size }}
+{{ my_array | reject: 'x' }}
+
+has
+
+{{ items | has: 'k' }}
+{{ items | has: 'k', 'C' }}
+{{ items | has: 'k', 'z' }}
+{{ items | has: 'k', 9 }}
+{{ items | has: 'n', 9 }}
+{{ items_with_nil | has: 'x', 1 }}
+{{ items_with_nil | has: 'x', 2 }}
+{{ truthy_rows | has: 'x', false }}
+{{ post | has: 'title' }}
+{{ fruits | has: 'plum' }}
+{{ unknown | has: 'x' }}
+{{ var_empty_array | has: 'x' }}
+
+find
+
+{% assign found = items | find: 'n', 9 %}{{ found.i }}
+{% assign found = items | find: 'k' %}{{ found.i }}
+{{ items | find: 'k', 'z' }}
+{{ fruits | find: 'peach' }}
+{{ items_with_nil | find: 'x', 2 }}
+{{ unknown | find: 'x' }}
+
+find_index
+
+{{ items | find_index: 'n', 9 }}
+{{ items | find_index: 'k', 'z' }}
+{{ items | find_index: 'missing' }}
+{{ post | find_index: 'title' }}
+{{ items_with_nil | find_index: 'x', 1 }}
+{{ items_with_nil | find_index: 'x', 2 }}
 
 newline_to_br
 
@@ -582,6 +755,7 @@ reverse
 {{ my_numbers | reverse | join: '#' }}
 {{ true | reverse | join: '#' }}
 {{ false | reverse | join: '#' }}
+{{ things | reverse | join: '#' }}
 {{ 1 | reverse | join: '#' }}
 {{ "text" | reverse | join: '#' }}
 {{ unknown | reverse | join: '#' }}
@@ -596,6 +770,12 @@ sort
 {{ false | sort | join: '#' }}
 {{ unknown | sort | join: '#' }}
 {% # {{ posts | sort | join: '#' }} %}
+{{ items | sort: 'n' | map: 'i' | join: ',' }}
+{{ items | sort: 'k' | map: 'i' | join: ',' }}
+{{ array | sort: unknown | join: '#' }}
+{{ items_with_nil | sort: 'x' }}
+{{ var_empty_array | sort: 'x' | size }}
+{{ mixed_types | sort }}
 
 sort_natural
 
@@ -603,7 +783,183 @@ sort_natural
 {{ (0..15) | sort_natural | join: ", " }}
 {{ 123 | sort_natural | join: ", " }}
 {{ fruits | sort_natural | join: ", " }}
+{{ strings_with_nil | sort_natural | join: "#" }}
+{% assign s = mixed_types | sort_natural %}{{ s[0] }}#{{ s[1] }}#{{ s[2].size }}
+{{ mixed_types | sort_natural }}
+{{ strings_with_nil | sort_natural | last }}
+{{ words | sort_natural | join: "#" }}
+{{ items | sort_natural: 'k' | map: 'i' | join: ',' }}
+{{ items | sort_natural: 'n' | map: 'i' | join: ',' }}
+{{ array | sort_natural: unknown | join: '#' }}
+{{ items_with_nil | sort_natural: 'x' }}
+{{ post | sort_natural }}
+{{ post | sort_natural | size }}
+{{ var_empty_hash | sort_natural }}
+{% assign s = post | sort_natural %}{{ s[0].title }}
 
 strip_html
 
 {{ "<!-- foo bar \\n test -->test" | strip_html }}
+
+String filters on values that are not strings
+
+{% assign html_list = "<b>a</b>,b & c" | split: "," %}
+
+escape_once
+
+{{ 5 | escape_once }}
+{{ 1.5 | escape_once }}
+{{ true | escape_once }}
+{{ nil | escape_once }}
+{{ nosuchthing | escape_once }}
+{{ html_list | escape_once }}
+{{ my_array | escape_once }}
+{{ things | escape_once }}
+{{ post | escape_once }}
+{% assign nil_result = nil | escape_once %}{% if nil_result %}truthy{% else %}falsy{% endif %}
+
+newline_to_br
+
+{{ 5 | newline_to_br }}
+{{ 1.5 | newline_to_br }}
+{{ true | newline_to_br }}
+{{ nil | newline_to_br }}
+{{ nosuchthing | newline_to_br }}
+{{ html_list | newline_to_br }}
+{{ my_array | newline_to_br }}
+{{ things | newline_to_br }}
+{{ post | newline_to_br }}
+{% assign nil_result = nil | newline_to_br %}{% if nil_result %}truthy{% else %}falsy{% endif %}
+
+strip_html
+
+{{ 5 | strip_html }}
+{{ 1.5 | strip_html }}
+{{ true | strip_html }}
+{{ nil | strip_html }}
+{{ nosuchthing | strip_html }}
+{{ html_list | strip_html }}
+{{ my_array | strip_html }}
+{{ things | strip_html }}
+{{ post | strip_html }}
+{% assign nil_result = nil | strip_html %}{% if nil_result %}truthy{% else %}falsy{% endif %}
+{{ "a <b>c</b> < d" | strip_html }}
+{{ "<script>a" | strip_html }}
+{{ "<script a" | strip_html }}
+{{ "<!-- a" | strip_html }}
+{{ "<!-->a" | strip_html }}
+{{ "<style>a</script>b" | strip_html }}
+{{ "<!-- <script>a</script> b" | strip_html }}
+{{ "<script <!-- > --> a" | strip_html }}
+{{ "a<<!-- -->b>c" | strip_html }}
+{{ "<SCRIPT>a</SCRIPT>" | strip_html }}
+
+strip_html with odd openings and closings
+
+an opening and its closing can't share characters
+[{{ "<!--->a" | strip_html }}]
+[{{ "<!--->a-->b" | strip_html }}]
+[{{ "<!---->a" | strip_html }}]
+[{{ "<!-- a --!> b --> c" | strip_html }}]
+nested and crossed
+[{{ "<!-- a <!-- b --> c --> d" | strip_html }}]
+[{{ "<script>a<script>b</script>c</script>d" | strip_html }}]
+[{{ "<style><script>a</style>b</script>c" | strip_html }}]
+[{{ "<script>a</style>b</script>c" | strip_html }}]
+[{{ "<script>a <!-- b</script>c --> d" | strip_html }}]
+an unclosed block does not stop the other kinds
+[{{ "<!-- a <script>b</script> <style>c</style> d" | strip_html }}]
+[{{ "<script>a <!-- b --> <style>c</style> d" | strip_html }}]
+[{{ "<style>a <!-- b --> <script>c</script> d" | strip_html }}]
+[{{ "<script>a <style>b <!-- c --> d" | strip_html }}]
+[{{ "<script a <style b <!-- c" | strip_html }}]
+[{{ "<script>a</script>b<script>c" | strip_html }}]
+closings without an opening
+[{{ "a</script>b<script>c" | strip_html }}]
+[{{ "a --> b <!-- c" | strip_html }}]
+[{{ "> a < b > c" | strip_html }}]
+almost a block
+[{{ "<scripted>a</script>b" | strip_html }}]
+[{{ "<script/>a</script>b" | strip_html }}]
+[{{ "<script>a</script >b</script>c" | strip_html }}]
+[{{ "<scRipt>a</script>b" | strip_html }}]
+[{{ "< script>a</script>b" | strip_html }}]
+[{{ "<! -- a -->b" | strip_html }}]
+removing a block joins what is around it
+[{{ "<s<!-- -->cript>a</script>b" | strip_html }}]
+[{{ "<scr<script></script>ipt>a</script>b" | strip_html }}]
+[{{ "<!<!-- -->-- a -->b" | strip_html }}]
+tags
+[{{ "<>a< >b</>c" | strip_html }}]
+[{{ "<<<a>>>b" | strip_html }}]
+[{{ "<a <b>c</b>" | strip_html }}]
+[{{ "<a title='>'>b</a>" | strip_html }}]
+[{{ "<é>ü</é>" | strip_html }}]
+[{{ "<" | strip_html }}{{ ">" | strip_html }}{{ "<>" | strip_html }}{{ "" | strip_html }}]
+over several lines
+[{{ "<a
+href='x'
+>b</a>" | strip_html }}]
+[{{ "<!-- a
+b -->c<script>
+d
+</script>e" | strip_html }}]
+
+strip_newlines
+
+{{ 5 | strip_newlines }}
+{{ 1.5 | strip_newlines }}
+{{ true | strip_newlines }}
+{{ nil | strip_newlines }}
+{{ nosuchthing | strip_newlines }}
+{{ html_list | strip_newlines }}
+{{ my_array | strip_newlines }}
+{{ things | strip_newlines }}
+{{ post | strip_newlines }}
+{% assign nil_result = nil | strip_newlines %}{% if nil_result %}truthy{% else %}falsy{% endif %}
+
+url_decode
+
+{{ 5 | url_decode }}
+{{ 1.5 | url_decode }}
+{{ true | url_decode }}
+{{ nil | url_decode }}
+{{ nosuchthing | url_decode }}
+{{ html_list | url_decode }}
+{{ my_array | url_decode }}
+{{ things | url_decode }}
+{{ post | url_decode }}
+{% assign nil_result = nil | url_decode %}{% if nil_result %}truthy{% else %}falsy{% endif %}
+{{ "%C3%A9" | url_decode }}
+{{ "%" | url_decode }}
+{{ "%zz" | url_decode }}
+{{ "%FF" | url_decode }}
+{{ "a%C3" | url_decode }}
+{{ "%ED%A0%80" | url_decode }}
+{{ "%FF" | url_decode | upcase }}
+{% assign decoded = "before" %}{% assign decoded = "%FF" | url_decode %}{{ decoded }}
+
+url_encode
+
+{{ 5 | url_encode }}
+{{ 1.5 | url_encode }}
+{{ true | url_encode }}
+{{ nil | url_encode }}
+{{ nosuchthing | url_encode }}
+{{ html_list | url_encode }}
+{{ my_array | url_encode }}
+{{ things | url_encode }}
+{{ post | url_encode }}
+{% assign nil_result = nil | url_encode %}{% if nil_result %}truthy{% else %}falsy{% endif %}
+
+remove_last with an argument longer than the input
+
+{{ "a" | remove_last: "rain" }}
+{{ 5 | remove_last: "rain" }}
+{{ nil | remove_last: "rain" }}
+
+replace_last with an argument longer than the input
+
+{{ "a" | replace_last: "rain", "x" }}
+{{ 5 | replace_last: "rain", "x" }}
+{{ nil | replace_last: "rain", "x" }}

@@ -1,5 +1,6 @@
 defmodule Solid.Tags.ForTag do
   alias Solid.{Argument, Parser, Variable}
+  alias Solid.Tags.CollectionSlice
 
   import Solid.NumberHelper, only: [to_integer: 1]
 
@@ -12,18 +13,28 @@ defmodule Solid.Tags.ForTag do
           reversed: boolean,
           parameters: %{parameter => Argument.t()},
           body: [Parser.entry()],
-          else_body: [Parser.entry()]
+          else_body: [Parser.entry()],
+          blank: boolean
         }
 
   @enforce_keys [:loc, :enumerable, :variable, :reversed, :parameters, :body, :else_body]
-  defstruct [:loc, :enumerable, :variable, :reversed, :parameters, :body, :else_body]
+  defstruct [
+    :loc,
+    :enumerable,
+    :variable,
+    :reversed,
+    :parameters,
+    :body,
+    :else_body,
+    blank: false
+  ]
 
   @behaviour Solid.Tag
 
   @impl true
   def parse("for", loc, context) do
     with {:ok, tokens, context} <- Solid.Lexer.tokenize_tag_end(context),
-         {:ok, variable, tokens} <- Variable.parse(tokens),
+         {:ok, variable, tokens} <- Variable.parse_name(tokens),
          {:ok, tokens} <- consume_in(tokens),
          {:ok, enumerable, tokens} <- Argument.parse(tokens),
          {:ok, reversed, tokens} <- parse_reversed(tokens),
@@ -32,19 +43,39 @@ defmodule Solid.Tags.ForTag do
          {:ok, body, tag_name, _tokens, context} <-
            Parser.parse_until(context, ~w(else endfor), "Expected endfor"),
          {:ok, else_body, context} <- parse_else_body(tag_name, context) do
-      {:ok,
-       %__MODULE__{
-         loc: loc,
-         enumerable: enumerable,
-         variable: variable,
-         reversed: reversed,
-         parameters: parameters,
-         body: Parser.remove_blank_text_if_blank_body(body),
-         else_body: Parser.remove_blank_text_if_blank_body(else_body)
-       }, context}
+      tag = %__MODULE__{
+        loc: loc,
+        enumerable: enumerable,
+        variable: variable,
+        reversed: reversed,
+        parameters: parameters,
+        body: body,
+        else_body: else_body
+      }
+
+      {:ok, remove_blank_text_if_blank(tag), context}
     else
       {:end, tokens} -> {:error, "Unexpected token", Parser.meta_head(tokens)}
       error -> error
+    end
+  end
+
+  # Whitespace is stripped from both the loop body and the else body, or from
+  # neither: a body that is blank on its own keeps its whitespace when the other
+  # one has output.
+  #
+  # The result is stored in `blank` so that an enclosing tag reads it instead of
+  # walking this tag's bodies again
+  defp remove_blank_text_if_blank(tag) do
+    if Solid.Block.blank?(tag.body) and Solid.Block.blank?(tag.else_body) do
+      %{
+        tag
+        | body: Parser.remove_text(tag.body),
+          else_body: Parser.remove_text(tag.else_body),
+          blank: true
+      }
+    else
+      tag
     end
   end
 
@@ -95,22 +126,13 @@ defmodule Solid.Tags.ForTag do
   defp drop_comma([{:comma, _meta} | tokens]), do: tokens
   defp drop_comma(tokens), do: tokens
 
+  defimpl Solid.Block do
+    def blank?(tag), do: tag.blank
+  end
+
   defimpl Solid.Renderable do
-    # Resolve fixed endpoints at parse time but never expand a range then.
     def render(%{enumerable: {:range, name, first, last}} = tag, context, options) do
-      count = max(0, last - first + 1)
-      context = %{context | registers: Map.put(context.registers, name, count + 1)}
-
-      values =
-        cond do
-          count == 0 -> []
-          match?({:once, _}, tag.body) -> [first]
-          match?({:repeat, _}, tag.body) -> first..last
-          tag.reversed -> :lists.seq(last, first, -1)
-          true -> :lists.seq(first, last)
-        end
-
-      do_for(values, tag, name, context, options)
+      render_values(first..last//1, tag, name, context, options)
     end
 
     def render(%{enumerable: {:variable, name, lookup}} = tag, context, options) do
@@ -150,11 +172,17 @@ defmodule Solid.Tags.ForTag do
           {:repeat, row} ->
             {List.duplicate(row, Enum.count(enumerable)), context}
 
-          {:items, body} ->
+          {:items, body} when is_list(enumerable) ->
             Solid.Renderer.render_items(enumerable, key, body, context, options)
 
           body ->
-            loop = {key, length(enumerable), parent, for_name}
+            body =
+              case body do
+                {:items, entries} -> entries
+                entries -> entries
+              end
+
+            loop = {key, Enum.count(enumerable), parent, for_name}
             {rows, context} = render_rows(enumerable, 0, loop, body, context, options, [])
             {:lists.reverse(rows), context}
         end
@@ -174,6 +202,24 @@ defmodule Solid.Tags.ForTag do
     defp render_rows([], _index, _loop, _body, context, _options, acc), do: {acc, context}
 
     defp render_rows([value | rest], index, loop, body, context, options, acc) do
+      render_row(value, rest, index, loop, body, context, options, acc)
+    end
+
+    # Walk ranges one value at a time, including descending, reversed segments.
+    defp render_rows(
+           %Range{first: value, last: last, step: step} = range,
+           index,
+           loop,
+           body,
+           context,
+           options,
+           acc
+         ) do
+      rest = if value == last, do: [], else: %{range | first: value + step}
+      render_row(value, rest, index, loop, body, context, options, acc)
+    end
+
+    defp render_row(value, rest, index, loop, body, context, options, acc) do
       {key, length, parent, for_name} = loop
       vars = Map.put(context.iteration_vars, key, value)
 
@@ -212,27 +258,46 @@ defmodule Solid.Tags.ForTag do
       }
     end
 
-    defp enumerable(value) when is_list(value) or (is_map(value) and not is_struct(value)),
-      do: value
+    defp enumerable(value) do
+      case value do
+        enumerable
+        when is_list(enumerable) or (is_map(enumerable) and not is_struct(enumerable)) ->
+          enumerable
 
-    defp enumerable(%Range{first: first, last: last}) when first <= last, do: first..last
-    defp enumerable(%Range{}), do: []
-    defp enumerable(value) when value in [nil, false], do: []
-    defp enumerable(value), do: [value]
+        %Range{first: first, last: last} when first <= last ->
+          first..last
+
+        %Range{} ->
+          []
+
+        "" ->
+          []
+
+        # A non-empty string is iterated once, as a whole, ignoring offset and limit
+        string when is_binary(string) ->
+          string
+
+        # Anything else (numbers, booleans, structs) is not iterable
+        _ ->
+          []
+      end
+    end
 
     defp apply_parameters(enumerable, %{parameters: params} = tag, for_name, context, _options)
          when is_list(enumerable) and map_size(params) == 0 do
-      registers = Map.put(context.registers, for_name, length(enumerable) + 1)
+      registers = Map.put(context.registers, for_name, length(enumerable))
       {:ok, apply_reversed(enumerable, tag), %{context | registers: registers}}
     end
 
     defp apply_parameters(enumerable, tag, for_name, context, options) do
-      with {:ok, start, context} <- offset(tag, for_name, context, options),
-           {:ok, finish, context} <- limit(enumerable, tag, context, options) do
-        last_offset = start + finish
-        context = %{context | registers: Map.put(context.registers, for_name, last_offset + 1)}
-        enumerable = Enum.slice(enumerable, start..last_offset//1)
-        {:ok, apply_reversed(enumerable, tag), context}
+      with {:ok, from, context} <- offset(tag, for_name, context, options),
+           {:ok, limit, context} <- limit(tag, context, options) do
+        to = if limit, do: from + limit
+        segment = CollectionSlice.slice(enumerable, from, to)
+        # `offset: continue` resumes where this segment ends
+        next_offset = from + Enum.count(segment)
+        context = %{context | registers: Map.put(context.registers, for_name, next_offset)}
+        {:ok, apply_reversed(segment, tag), context}
       end
     end
 
@@ -259,25 +324,23 @@ defmodule Solid.Tags.ForTag do
 
     defp continue?(_), do: false
 
-    defp limit(enumerable, tag, context, options) do
+    defp limit(tag, context, options) do
       if argument = tag.parameters[:limit] do
         {:ok, limit, context} = Argument.get(argument, context, [], options)
 
         case to_integer(limit) do
-          {:ok, limit} -> {:ok, limit - 1, context}
+          {:ok, limit} -> {:ok, limit, context}
           {:error, message} -> {:error, message, context}
         end
       else
-        {:ok, Enum.count(enumerable), context}
+        {:ok, nil, context}
       end
     end
 
-    defp apply_reversed(enumerable, tag) do
-      if tag.reversed do
-        Enum.reverse(enumerable)
-      else
-        enumerable
-      end
-    end
+    defp apply_reversed(%Range{first: first, last: last, step: step}, %{reversed: true}),
+      do: last..first//-step
+
+    defp apply_reversed(enumerable, %{reversed: true}), do: Enum.reverse(enumerable)
+    defp apply_reversed(enumerable, _tag), do: enumerable
   end
 end

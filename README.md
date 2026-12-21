@@ -121,6 +121,10 @@ end)
 
 The callback must return either `{:ok, value}` or `:error`.
 
+A custom filter that raises `ArgumentError` renders `Liquid error (line N): ` followed by the
+exception's message, and the error is collected. The message is not escaped, so it should not
+include untrusted input.
+
 ## Strict rendering
 
 If there are any missing variables/filters and `strict_variables: true` or `strict_filters: true` are passed as options `Solid.render/3` returns `{:error, errors, result}` where errors is the list of collected errors and `result` is the rendered template.
@@ -155,9 +159,9 @@ and pass the resulting map as the `:tags` option to `Solid.parse/2`.
 
 ### In-memory partials
 
-To avoid file reads during rendering, load the sources into a map once.
-If the same templates serve many requests, call `Solid.FileSystem.prepare/1`
-when you build the map. Both `include` and `render` can use it.
+Pass a map of Liquid source strings to your file system. Both `include`
+and `render` accept raw sources. Solid reads each requested partial at
+render time, so a new or changed template is visible immediately.
 
 ```elixir
 defmodule MemoryFileSystem do
@@ -175,19 +179,17 @@ defmodule MemoryFileSystem do
 end
 
 sources = %{"header.liquid" => "<h1>{{ title }}</h1>"}
-templates = Solid.FileSystem.prepare(sources)
 page = Solid.parse!("{% include 'header' %}")
-opts = [file_system: {MemoryFileSystem, templates}]
+opts = [file_system: {MemoryFileSystem, sources}]
 Solid.render!(page, %{"title" => "Welcome"}, opts) |> IO.iodata_to_binary()
 # => "<h1>Welcome</h1>"
 ```
 
-The prepared map holds the source and its parse result. Each render still
-uses the current data. Rebuild the map when the templates change. Solid
-reports syntax errors when a partial is used and parses the original source
-if the caller uses different tags or enables filters in conditions.
-
-You can also pass `sources` directly if you use the templates only once.
+For stable templates reused across requests, you can optionally pass
+`Solid.FileSystem.prepare(sources)` instead. This map holds each source
+and its parse result. Rebuild the map when the templates change.
+Solid reports syntax errors when a partial is used and parses the original
+source if the caller changes tags or enables filters in conditions.
 
 ## Caching
 
@@ -276,6 +278,31 @@ end
 
 # ...
 Solid.render!(template, %{"number" => 4}, matcher_module: MyMatcher)
+```
+
+The matcher is called with a scope and the variable's full path, e.g.
+`match(render_data, ["user", "email"])` for `{{ user.email }}`. Solid looks a name up in `for`
+loop variables, then `assign`ed variables, then the render data. The matcher is asked about loop
+and `assign`ed variables only when the scope holds that name, and about every name in the render
+data, so it can resolve them its own way (e.g. atom keys or computed values).
+
+`Solid.Matcher` reads `size` and `first` on a map as its size and first entry. A matcher that
+hands the whole render data to `Solid.Matcher` therefore renders an undefined `{{ size }}` as the
+size of the render data, and `{% increment size %}` starts counting from it, since
+`increment`/`decrement` counters are kept alongside the render data. To avoid that, look the root
+name up yourself and hand only the rest of the path to `Solid.Matcher`:
+
+```elixir
+defmodule RootLookupMatcher do
+  def match(data, [root | keys]) when is_map(data) and not is_struct(data) do
+    case Map.fetch(data, root) do
+      {:ok, value} -> Solid.Matcher.match(value, keys)
+      :error -> {:error, :not_found}
+    end
+  end
+
+  def match(data, keys), do: Solid.Matcher.match(data, keys)
+end
 ```
 
 ## Sigil Support
