@@ -179,17 +179,10 @@ defmodule Solid do
     {:ok, [text], []}
   end
 
-  def render(%Template{tags: tags} = template, data, options) do
+  def render(%Template{} = template, data, options) do
     {matcher, options} = render_options(options)
-
-    context =
-      case data do
-        %Context{} -> %{data | matcher_module: matcher, tags: tags, partials: nil}
-        _ -> %Context{counter_vars: data, matcher_module: matcher, tags: tags}
-      end
-
-    {entries, context} = RenderPlan.select(template, context, options)
-    {result, context} = Renderer.render(entries, context, options)
+    {entries, context} = RenderPlan.start(template, data, matcher, options)
+    {result, context} = Renderer.render_root(entries, context, options)
 
     process_result(result, context, options)
   catch
@@ -201,6 +194,7 @@ defmodule Solid do
     Renderer.render(List.wrap(text), context, options)
   end
 
+  @compile {:inline, render_options: 1, default_filters: 1, process_result: 3}
   # Resolve the caller's options once, including for any nested partials.
   defp render_options([]), do: {Solid.Matcher, default_filters([])}
   defp render_options([{:file_system, _}] = opts), do: {Solid.Matcher, default_filters(opts)}
@@ -211,7 +205,10 @@ defmodule Solid do
   end
 
   defp default_filters(opts) do
-    [{:custom_filters, Application.get_env(:solid, :custom_filters, Solid.StandardFilter)} | opts]
+    [
+      {:custom_filters, :application.get_env(:solid, :custom_filters, Solid.StandardFilter)}
+      | opts
+    ]
   end
 
   defp process_result(result, %{errors: []}, _options), do: {:ok, result, []}

@@ -33,45 +33,21 @@ defmodule Solid.Parser do
     }
   end
 
-  # While rendering a partial, text and simple objects can go straight
-  # into the plan. Carry the source position separately and only construct
-  # a parser context if we have to resume the regular parser at another entry.
+  # Successful simple interpolations can be compiled with just a byte
+  # offset. Compute line and column when an error needs a location or the
+  # remaining source needs the full grammar.
   @doc false
-  def parse_partial(text, output) do
-    parse_partial(text, 1, 1, :persistent_term.get({__MODULE__, :patterns}), output, [])
+  def filter_location({source, offset}) do
+    {_, newlines} = :persistent_term.get({__MODULE__, :patterns})
+    {line, column} = advance_text(1, 1, binary_part(source, 0, offset), offset, newlines)
+    %Loc{line: line, column: column}
   end
 
-  defp parse_partial("", _, _, _, _, acc), do: {:ok, acc, []}
+  def filter_location(loc), do: loc
 
-  defp parse_partial("{%" <> _ = text, line, col, patterns, _, acc),
-    do: parse_rest(text, line, col, patterns, acc)
-
-  defp parse_partial("{{" <> _ = text, line, col, patterns, output, acc) do
-    with {:ok, tokens, rest, next_line, next_col} <- Lexer.tokenize_object(text, line, col),
-         {:out, _} = entry <- output.(tokens) do
-      parse_partial(rest, next_line, next_col, patterns, output, [entry | acc])
-    else
-      _ -> parse_rest(text, line, col, patterns, acc)
-    end
-  end
-
-  defp parse_partial(text, line, col, patterns, output, acc) do
-    case split_text(text, line, col, patterns, true) do
-      {"", rest, line, col} -> parse_partial(rest, line, col, patterns, output, acc)
-      {text, rest, line, col} -> parse_partial(rest, line, col, patterns, output, [text | acc])
-    end
-  end
-
-  defp parse_rest(text, line, col, patterns, acc) do
-    context = %ParserContext{
-      rest: text,
-      line: line,
-      column: col,
-      mode: :normal,
-      patterns: patterns
-    }
-
-    with {:ok, tree} <- parse(context, [], []), do: {:ok, acc, tree}
+  @doc false
+  def parse_remainder(source, rest) do
+    source |> context([]) |> skip(byte_size(source) - byte_size(rest)) |> parse([], [])
   end
 
   defp parse(%ParserContext{rest: "", mode: :normal}, acc, errors) do

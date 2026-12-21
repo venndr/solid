@@ -1,7 +1,7 @@
 defmodule Solid.StringHelper do
   @moduledoc false
 
-  import Bitwise, only: [band: 2, bor: 2]
+  import Bitwise, only: [band: 2, bor: 2, bxor: 2, bsr: 2]
 
   def grapheme_length(string) do
     if ascii?(string), do: byte_size(string), else: String.length(string)
@@ -24,13 +24,49 @@ defmodule Solid.StringHelper do
     end
   end
 
-  def upcase(string) do
-    if ascii?(string), do: String.upcase(string, :ascii), else: String.upcase(string)
+  @high_bits 0x80_80_80_80_80_80_80
+  @ones 0x01_01_01_01_01_01_01
+
+  def upcase(value) do
+    ascii_case(value, (128 - ?a) * @ones, (127 - ?z) * @ones, <<>>) || String.upcase(value)
   end
 
-  def downcase(string) do
-    if ascii?(string), do: String.downcase(string, :ascii), else: String.downcase(string)
+  def downcase(value) do
+    ascii_case(value, (128 - ?A) * @ones, (127 - ?Z) * @ones, <<>>) || String.downcase(value)
   end
+
+  # Adding (128 - low) sets each high bit at the first letter. Adding
+  # (127 - high) does the same just after the last letter. The XOR marks
+  # only letters in that range. No byte carries into its neighbour on ASCII.
+  @compile {:inline, toggle: 3}
+  defp toggle(word, start, stop) do
+    letters = band(bxor(word + start, word + stop), @high_bits)
+    bxor(word, bsr(letters, 2))
+  end
+
+  defp ascii_case(<<a::56, b::56, rest::binary>>, start, stop, acc)
+       when band(bor(a, b), @high_bits) == 0 do
+    ascii_case(
+      rest,
+      start,
+      stop,
+      <<acc::binary, toggle(a, start, stop)::56, toggle(b, start, stop)::56>>
+    )
+  end
+
+  defp ascii_case(<<word::56, rest::binary>>, start, stop, acc) when band(word, @high_bits) == 0,
+    do: ascii_case(rest, start, stop, <<acc::binary, toggle(word, start, stop)::56>>)
+
+  defp ascii_case(<<>>, _, _, acc), do: acc
+
+  # A fixed-width match keeps the last partial word in a register.
+  for bits <- [8, 16, 24, 32, 40, 48] do
+    defp ascii_case(<<word::size(unquote(bits))>>, start, stop, acc)
+         when band(word, @high_bits) == 0,
+         do: <<acc::binary, toggle(word, start, stop)::size(unquote(bits))>>
+  end
+
+  defp ascii_case(_, _, _, _), do: nil
 
   def capitalize(<<head, tail::binary>> = string) when head < 128 do
     if lowercase_ascii?(tail) do
@@ -43,7 +79,6 @@ defmodule Solid.StringHelper do
   def capitalize(string), do: String.capitalize(string)
 
   @spaces 0x20_20_20_20_20_20_20
-  @high_bits 0x80_80_80_80_80_80_80
   @lower_a 0x61_61_61_61_61_61_61
 
   defp lowercase_ascii?(<<chunk::56, rest::binary>>)

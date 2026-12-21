@@ -12,7 +12,9 @@ defmodule Solid.Partial do
   @max_partials 32
 
   # Always ask the file system, including for repeated or dynamic names.
-  def load(name, loc, %{partials: {module, instance, memo}} = context, options) do
+  def load(name, loc, context, options, mode \\ :reuse)
+
+  def load(name, loc, %{partials: {module, instance, memo}} = context, options, mode) do
     case module.read_template_file(name, instance) do
       {:ok, file} when is_tuple(memo) ->
         source = if is_struct(file, Prepared), do: file.source, else: file
@@ -21,20 +23,24 @@ defmodule Solid.Partial do
       {:ok, %Prepared{result: result}} ->
         loaded(result, context, options)
 
+      {:ok, source} when mode == :once ->
+        loaded(RenderPlan.parse_partial(source), context, options)
+
       {:ok, source} when is_map_key(memo, source) ->
         {:ok, :erlang.map_get(source, memo), context, options}
 
       {:ok, source} ->
-        result = compile_for_render(source)
-        context = remember(result, source, context)
-        loaded(result, context, options)
+        case RenderPlan.parse_partial(source) do
+          {:ok, plan} -> {:ok, plan, remember(plan, source, context), options}
+          {:error, _} = error -> loaded(error, context, options)
+        end
 
       {:error, error} ->
         missing(error, loc, context)
     end
   end
 
-  def load(name, loc, context, options) do
+  def load(name, loc, context, options, _) do
     {file_system, instance} = options[:file_system] || {Solid.BlankFileSystem, nil}
     options = Keyword.put(options, :tags, context.tags)
 
@@ -85,12 +91,10 @@ defmodule Solid.Partial do
 
   defp for_render(result), do: result
 
-  defp remember({:ok, template}, source, %{partials: {module, instance, memo}} = context) do
+  defp remember(template, source, %{partials: {module, instance, memo}} = context) do
     memo = if map_size(memo) < @max_partials, do: memo, else: %{}
     %{context | partials: {module, instance, Map.put(memo, source, template)}}
   end
-
-  defp remember({:error, _}, _, context), do: context
 
   @compile {:inline, loaded: 3}
   defp loaded({:ok, template}, context, options), do: {:ok, template, context, options}
@@ -99,13 +103,6 @@ defmodule Solid.Partial do
   defp missing(error, loc, context) do
     error = if Map.has_key?(error, :loc), do: %{error | loc: loc}, else: error
     {:error, "This liquid context does not allow includes.", Context.put_errors(context, error)}
-  end
-
-  defp compile_for_render(source) do
-    case Solid.Parser.parse_partial(source, &RenderPlan.output/1) do
-      {:ok, prefix, tree} -> {:ok, RenderPlan.partial(prefix, tree)}
-      {:error, errors} -> {:error, Solid.template_error(source, errors)}
-    end
   end
 
   # Strict mode and custom matchers can still use the original parse tree.

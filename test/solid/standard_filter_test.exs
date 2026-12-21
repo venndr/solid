@@ -5,6 +5,29 @@ defmodule Solid.StandardFilterTest do
 
   @loc %Solid.Parser.Loc{line: 1, column: 1}
 
+  test "case filters preserve punctuation, partial groups of ASCII bytes and Unicode" do
+    ascii = :erlang.list_to_binary(Enum.to_list(0..127))
+
+    for offset <- 0..27, suffix <- ["", "ß-éÅ", "Σ", "👨‍👩‍👧‍👦"] do
+      input = binary_part(ascii, offset, byte_size(ascii) - offset) <> suffix
+      assert StandardFilter.upcase(input) == String.upcase(input)
+      assert StandardFilter.downcase(input) == String.downcase(input)
+    end
+  end
+
+  test "numeric date fields keep calendar padding and fractional seconds" do
+    for date <- [~N[0001-01-02 03:04:05.001002], ~U[2025-12-31 23:59:58.999999Z]],
+        format <- ~w(%Y %m %d %H %M %S %f %Y-%m-%dT%H:%M:%S.%f) do
+      assert StandardFilter.date(date, format) == Calendar.strftime(date, format)
+    end
+
+    for name <- ["now", "today"] do
+      before = Date.utc_today()
+      result = StandardFilter.date(name, "%Y-%m-%d")
+      assert result in [Date.to_iso8601(before), Date.to_iso8601(Date.utc_today())]
+    end
+  end
+
   describe "date format widths" do
     test "distinguishes plain directives, escaped percent signs and padded extensions" do
       date = ~N[2024-12-30 09:00:00.005]

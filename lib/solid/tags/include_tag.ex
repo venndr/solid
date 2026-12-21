@@ -82,8 +82,8 @@ defmodule Solid.Tags.IncludeTag do
   end
 
   @doc false
-  def render_partial(name, rows, loc, context, options) do
-    case Partial.load(name, loc, context, options) do
+  def render_partial(name, rows, loc, context, options, mode \\ :reuse) do
+    case Partial.load(name, loc, context, options, mode) do
       {:ok, template, context, options} ->
         render_rows(rows, template, context, options)
 
@@ -94,6 +94,11 @@ defmodule Solid.Tags.IncludeTag do
 
   defp render_rows(args, text, context, _) when is_map(args) and is_binary(text) and text != "",
     do: {[[text]], context}
+
+  defp render_rows(args, {:inline, entries}, context, options) when is_map(args) do
+    {text, context} = Solid.Renderer.render_include(entries, args, context, options)
+    {[text], context}
+  end
 
   defp render_rows(args, template, context, options) when is_map(args) do
     {row, context} = row(args, template, context, options)
@@ -123,9 +128,6 @@ defmodule Solid.Tags.IncludeTag do
       row(Map.put(args, key, item), template, context, options)
     end)
   end
-
-  defp row(args, {:inline, entries}, context, options),
-    do: Solid.Renderer.render_include(entries, args, context, options)
 
   defp row(_args, text, context, options) when is_binary(text),
     do: Partial.render(text, nil, context, options)

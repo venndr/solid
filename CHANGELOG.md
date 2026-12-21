@@ -9,6 +9,10 @@
 
 ## Performance
 
+* Render text, field lookups and simple filters directly from raw partial
+  sources without requiring `Solid.FileSystem.prepare/1`. More complex
+  expressions and tags still use the full parser.
+* Speed up common UTC date formats and ASCII case conversion.
 * Reuse parsed partials within a render and avoid copying the caller's
   variables for read-only includes. Each invocation still reads the file system.
 * Prepare lookups, built-in filters and simple loops when parsing a template
