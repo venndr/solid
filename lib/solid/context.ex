@@ -234,6 +234,7 @@ defmodule Solid.Context do
   defp cycle_to_map([value | rest], index, acc),
     do: cycle_to_map(rest, index + 1, Map.put(acc, index, value))
 
+  @compile {:inline, get_from_scope: 4, missing_root?: 2, guarded_scope?: 2}
   defp get_from_scope(context, scope, variable, opts)
        when scope in [:vars, :counter_vars, :iteration_vars] do
     data = Map.fetch!(context, scope)
@@ -241,7 +242,7 @@ defmodule Solid.Context do
     # A scope is not a value the template can read properties of: `size` and
     # `first` name a variable here, never the size or first entry of the scope.
     # So a matcher is not asked about a name a plain-map scope lacks
-    if guarded_scope?(context, scope) and missing_root?(data, variable),
+    if missing_root?(data, variable) and guarded_scope?(context, scope),
       do: {:error, :not_found},
       else:
         Solid.Matcher.Builtins.resolve(
@@ -261,8 +262,8 @@ defmodule Solid.Context do
   defp guarded_scope?(context, :counter_vars),
     do: context.matcher_module == Solid.Matcher and Solid.Matcher.Builtins.builtin?(%{})
 
-  defp missing_root?(data, [key | _]) when is_map(data) and not is_struct(data),
-    do: not Map.has_key?(data, key)
+  defp missing_root?(data, [key | _]) when is_map(data) and not is_map_key(data, key),
+    do: not is_struct(data)
 
   defp missing_root?(_data, _variable), do: false
 

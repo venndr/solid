@@ -28,6 +28,12 @@ defmodule Solid.BinaryCondition do
   @calendar_types [Date, DateTime, NaiveDateTime, Time]
 
   @doc false
+  # Both modes compare numbers directly.
+  for op <- [:==, :!= | @relational_operators] do
+    def eval_op(left, unquote(op), right, _) when is_number(left) and is_number(right),
+      do: unquote(op)(left, right)
+  end
+
   def eval_op(left, op, right, :liquid), do: eval_op(left, op, right)
 
   # MG uses Erlang term ordering, so even numeric-looking text sorts
@@ -35,6 +41,7 @@ defmodule Solid.BinaryCondition do
   def eval_op(left, op, right, :mg),
     do: Solid.Expression.eval_op(operand(left), op, operand(right))
 
+  @compile {:inline, operand: 1}
   defp operand(%Empty{}), do: :empty
   defp operand(value), do: value
 

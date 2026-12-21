@@ -1,3 +1,15 @@
+# v0.21.3-mg
+
+## Performance
+
+* Speed up filter chains, variable lookups, loops and repeated includes
+  while preserving MG output and error reporting. Partial templates can
+  still be supplied as raw strings.
+* Reduce allocations for short ASCII strings and scan longer strings in
+  larger chunks when escaping HTML or counting graphemes.
+* Reuse numeric local date fields for `now` and `today` within the same
+  second across render processes.
+
 # v0.21.2-mg
 
 ## MG compatibility

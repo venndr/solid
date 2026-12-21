@@ -13,6 +13,7 @@ defmodule Solid.Filter do
   """
 
   alias Solid.{DateFormat, StringHelper}
+  require DateFormat
 
   import Kernel, except: [abs: 1, ceil: 1, round: 1, floor: 1, apply: 2]
 
@@ -154,25 +155,28 @@ defmodule Solid.Filter do
     if not DateFormat.calendar_format?(format) and DateFormat.width_too_large?(format),
       do: raise(%Solid.ArgumentError{message: "internal"})
 
-    try do
-      DateFormat.strftime(date, format)
-    rescue
-      KeyError -> ""
-      ArgumentError -> ""
-    end
+    format_date(date, format)
   end
 
   def date(date, format) when is_integer(date) do
     case DateTime.from_unix(date) do
+      {:ok, datetime} when DateFormat.numeric_format?(format) -> format_date(datetime, format)
       {:ok, datetime} -> date(datetime, format)
       _ -> ""
     end
   end
 
+  def date(date, format) when date in ["now", "today"] and DateFormat.numeric_format?(format),
+    do: DateFormat.local_field(format, :erlang.system_time(:second))
+
   def date(date, format) when date in ["now", "today"] and is_binary(format) do
     if DateFormat.calendar_format?(format) do
       {{y, m, d}, {h, min, s}} = :erlang.localtime()
-      date(%NaiveDateTime{year: y, month: m, day: d, hour: h, minute: min, second: s}, format)
+
+      format_date(
+        %NaiveDateTime{year: y, month: m, day: d, hour: h, minute: min, second: s},
+        format
+      )
     else
       date(NaiveDateTime.local_now(), format)
     end
@@ -190,6 +194,13 @@ defmodule Solid.Filter do
   end
 
   def date(_, _), do: ""
+
+  defp format_date(date, format) do
+    DateFormat.strftime(date, format)
+  rescue
+    KeyError -> ""
+    ArgumentError -> ""
+  end
 
   @doc """
   Allows you to specify a fallback in case a value doesn’t exist.

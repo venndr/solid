@@ -8,7 +8,7 @@ defmodule Solid.HTMLTest do
 
     for offset <- 1..14, byte <- 0..255 do
       prefix = String.duplicate("x", offset)
-      suffix = "safe text"
+      suffix = "text without escapes"
       input = prefix <> <<byte>> <> suffix
 
       expected =

@@ -102,6 +102,10 @@ defmodule Solid.HTML do
     end
   end
 
+  defp to_iodata(<<a::56, b::56, rest::binary>>, skip, original, acc, len)
+       when escape_free(a) and escape_free(b),
+       do: to_iodata(rest, skip, original, acc, len + 14)
+
   defp to_iodata(<<chunk::56, rest::binary>>, skip, original, acc, len)
        when escape_free(chunk),
        do: to_iodata(rest, skip, original, acc, len + 7)

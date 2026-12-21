@@ -72,6 +72,7 @@ defmodule Solid.Matcher.Builtins do
   # even Map or List before protocol consolidation. A standalone Solid call
   # can still render ordinary data without installing global implementations.
   @doc false
+  @compile {:inline, lookup: 4, lookup: 3, path_options: 3}
   def lookup(data, keys, opts, mode), do: lookup(data, keys, path_options(keys, mode, opts))
 
   @doc false
@@ -82,13 +83,19 @@ defmodule Solid.Matcher.Builtins do
   # A host matcher may delegate the rest of a path directly to the
   # protocol. Carry the mode through that call for virtual properties,
   # without changing the options for ordinary lookups or filters.
+  defp path_options([key, field], :mg, opts)
+       when key not in ["first", "last"] and field not in ["first", "last"], do: opts
+
   defp path_options([key | _], :mg, opts) when key in ["first", "last"],
     do: [{__MODULE__, :mg} | opts]
 
+  defp path_options([_], :mg, opts), do: opts
   defp path_options([_ | keys], :mg, opts), do: path_options(keys, :mg, opts)
   defp path_options(_, _, opts), do: opts
 
   @doc false
+  def resolve(Solid.Matcher, data, keys, opts, mode), do: lookup(data, keys, opts, mode)
+
   def resolve(module, data, keys, opts, mode),
     do: resolve(module, data, keys, path_options(keys, mode, opts))
 
@@ -111,7 +118,16 @@ defmodule Solid.Matcher.Builtins do
     end
   end
 
+  # Host applications may replace any of the built-ins. Never bypass
+  # their protocol implementations with direct field reads.
   @doc false
+  def builtin_matchers? do
+    builtin?(%{}) and builtin?([]) and builtin?("") and builtin?(nil) and
+      builtin?({}) and builtin?(0) and builtin?(0.0)
+  end
+
+  @doc false
+  @compile {:inline, builtin?: 1, builtin?: 2, builtin: 1}
   def builtin?(value), do: builtin?(Solid.Matcher.impl_for(value), value)
 
   @doc false

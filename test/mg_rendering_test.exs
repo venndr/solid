@@ -86,6 +86,46 @@ defmodule Solid.MGRenderingTest do
     assert IO.iodata_to_binary(diagnostics) =~ "Liquid error (line 1): private filter detail"
   end
 
+  test "a successful numeric filter preserves earlier errors in output, assignment and echo" do
+    source =
+      "x{{ v | divided_by: 0 | plus: 1 | times: 3 }}" <>
+        "{% assign x = v | divided_by: 0 | plus: 1 %}{{ x }}" <>
+        "{% echo v | divided_by: 0 | plus: 1 | modulo: 0 | plus: 9 %}"
+
+    assert {:error, errors, "x18615"} = render(source, %{"v" => 5})
+    assert Enum.map(errors, & &1.message) == List.duplicate("divided by 0", 4)
+
+    assert Enum.map(errors, & &1.loc.column) ==
+             for({pos, _} <- :binary.matches(source, ["divided_by", "modulo"]), do: pos + 1)
+  end
+
+  test "a tuple passed through a filter is still a value for the next filter" do
+    assert render("{{ pair | default: 'F' | first }}", %{"pair" => {"a", "b"}}) == ""
+  end
+
+  test "include for reuses text but renders each field in the current mode" do
+    files = %{"row" => "[{{ item.k }}={{ item.v }}]"}
+    data = %{"rows" => [%{"k" => "x", "v" => 2}, %{"k" => false, "v" => "abc"}, %{}]}
+    fields = [{"x", "2"}, {"false", "abc"}, {"", ""}]
+    mg = for {k, v} <- fields, do: [["["], k, ["="], v, ["]"]]
+    liquid = for {k, v} <- fields, do: ["[", k, "=", v, "]"]
+
+    for partials <- [files, Solid.FileSystem.prepare(files)] do
+      opts = [file_system: {Files, partials}]
+      page = Solid.parse!("{% include 'row' for rows as item %}", opts)
+      assert {:ok, [^mg]} = Solid.render(page, data, opts)
+      assert {:ok, [^liquid], []} = Solid.render_with_errors(page, data, opts)
+    end
+  end
+
+  test "local clock fields follow the sampled second, even across a clock change" do
+    for format <- ~w(%Y %m %d %H %M %S),
+        second <- [0, 1_710_053_999, 1_710_054_000, 1_710_054_000, 1_710_053_999, 0] do
+      local = :calendar.system_time_to_local_time(second, :second) |> NaiveDateTime.from_erl!()
+      assert Solid.DateFormat.local_field(format, second) == Calendar.strftime(local, format)
+    end
+  end
+
   test "MG orders all text above numbers without coercing it or reporting errors" do
     source =
       for op <- ~w(> >= < <= == !=), into: "" do

@@ -104,22 +104,12 @@ defmodule Solid.RenderPlan do
 
   defp select(template, opts) do
     with true <- template.tags == Solid.Tag.default_tags(),
-         true <- builtin_matchers?(),
+         true <- Solid.Matcher.Builtins.builtin_matchers?(),
          partials when partials != :fallback <- options(opts, nil) do
       {current_plan(template), partials}
     else
       _ -> {template.parsed_template, nil}
     end
-  end
-
-  # Host applications may replace any of the built-ins. Never bypass
-  # their protocol implementations with direct field reads.
-  defp builtin_matchers? do
-    alias Solid.Matcher.Builtins
-
-    Builtins.builtin?(%{}) and Builtins.builtin?([]) and Builtins.builtin?("") and
-      Builtins.builtin?(nil) and Builtins.builtin?({}) and Builtins.builtin?(0) and
-      Builtins.builtin?(0.0)
   end
 
   # Resolve the file system and cache once per render. Explicit NoCache

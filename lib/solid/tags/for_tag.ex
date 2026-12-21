@@ -142,7 +142,7 @@ defmodule Solid.Tags.ForTag do
     end
 
     def render(tag, context, options) do
-      name = "#{tag.variable.identifier}-#{tag.enumerable}"
+      name = "#{tag.variable.identifier}-#{enumerable_name(tag.enumerable)}"
 
       {:ok, value, context} =
         case tag.enumerable do
@@ -155,6 +155,16 @@ defmodule Solid.Tags.ForTag do
 
       render_values(value, tag, name, context, options)
     end
+
+    defp enumerable_name(%Variable{original_name: name}), do: name
+
+    defp enumerable_name(%Solid.Range{
+           start: %Solid.Literal{value: a},
+           finish: %Solid.Literal{value: b}
+         })
+         when is_integer(a) and is_integer(b), do: "(#{a}..#{b})"
+
+    defp enumerable_name(arg), do: to_string(arg)
 
     defp render_values(value, tag, name, context, options) do
       values = enumerable(value, context.render_mode)
@@ -172,6 +182,18 @@ defmodule Solid.Tags.ForTag do
 
     defp do_for([], tag, _for_name, context, _options), do: {tag.else_body, context}
 
+    # Planned list loops with no outer bindings need no iteration state to restore.
+    defp do_for(
+           values,
+           %{body: {:items, body}} = tag,
+           _,
+           %{iteration_vars: vars} = context,
+           options
+         )
+         when is_list(values) and map_size(vars) == 0 do
+      Solid.Renderer.render_items(values, tag.variable.identifier, body, context, options)
+    end
+
     defp do_for(enumerable, tag, for_name, context, options) do
       key = tag.variable.identifier
       parent = Map.get(context.iteration_vars, "forloop")
@@ -183,7 +205,7 @@ defmodule Solid.Tags.ForTag do
 
           {:repeat, row} ->
             row = Solid.Renderer.static_row(row, context.render_mode)
-            {List.duplicate(row, Enum.count(enumerable)), context}
+            {List.duplicate(row, count(enumerable)), context}
 
           {:items, body} when is_list(enumerable) ->
             Solid.Renderer.render_items(enumerable, key, body, context, options)
@@ -195,7 +217,7 @@ defmodule Solid.Tags.ForTag do
                 entries -> entries
               end
 
-            loop = {key, Enum.count(enumerable), parent, for_name}
+            loop = {key, count(enumerable), parent, for_name}
             {rows, context} = render_rows(enumerable, 0, loop, body, context, options, [])
             {:lists.reverse(rows), context}
         end
@@ -211,6 +233,9 @@ defmodule Solid.Tags.ForTag do
 
       {rows, %{context | iteration_vars: iteration_vars}}
     end
+
+    defp count(%Range{} = range), do: Range.size(range)
+    defp count(values), do: length(values)
 
     defp render_rows([], _index, _loop, _body, context, _options, acc), do: {acc, context}
 
@@ -296,6 +321,21 @@ defmodule Solid.Tags.ForTag do
         _ ->
           []
       end
+    end
+
+    # Unit-step ranges already end on an item, so no reslicing is needed.
+    defp apply_parameters(
+           %Range{step: step} = range,
+           %{parameters: params} = tag,
+           name,
+           context,
+           _options
+         )
+         when step in [-1, 1] and map_size(params) == 0 do
+      size = Range.size(range)
+      registers = Map.put(context.registers, name, size)
+      values = if size == 0, do: [], else: apply_reversed(range, tag)
+      {:ok, values, %{context | registers: registers}}
     end
 
     defp apply_parameters(enumerable, %{parameters: params} = tag, for_name, context, _options)

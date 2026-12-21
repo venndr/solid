@@ -51,7 +51,12 @@ defmodule Solid.Tags.AssignTag do
     def render(tag, context, options) do
       case Solid.Argument.fetch(tag.object.argument, context, tag.object.filters, options) do
         {:ok, new_value, context} ->
-          name = to_string(tag.argument)
+          name =
+            case tag.argument do
+              %Variable{original_name: name} -> name
+              argument -> to_string(argument)
+            end
+
           context = %{context | vars: Map.put(context.vars, name, new_value)}
 
           # Preserve the typed map for further lookups while remembering

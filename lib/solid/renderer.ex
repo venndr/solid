@@ -1,8 +1,29 @@
 defmodule Solid.Renderer do
   @moduledoc false
 
-  alias Solid.{Argument, BinaryCondition, Context, Object, Renderable, StandardFilter, Text}
-  alias Solid.Tags.{BreakTag, ContinueTag, ForTag, IncludeTag, RenderTag}
+  alias Solid.{
+    Argument,
+    BinaryCondition,
+    Context,
+    DateFormat,
+    Object,
+    Renderable,
+    StandardFilter,
+    Text
+  }
+
+  alias Solid.Tags.{
+    AssignTag,
+    BreakTag,
+    CaptureTag,
+    ContinueTag,
+    ForTag,
+    IfTag,
+    IncludeTag,
+    RenderTag
+  }
+
+  require DateFormat
 
   # MG text nodes are single-element lists. Objects remain scalar strings.
   @compile {:inline, text: 2}
@@ -62,28 +83,32 @@ defmodule Solid.Renderer do
   # A partial interpolating only the bound value can build each output
   # row in order, without a new scope or a reversed intermediate list.
   def render_rows(values, key, entries, context, opts) do
-    case fields(entries, key) do
+    case fields(entries, key, context.render_mode) do
       nil -> render_items(values, key, entries, context, opts)
       fields -> {:lists.map(&row(fields, &1, context), values), context}
     end
   end
 
-  defp fields([], _), do: []
+  defp fields([], _, _), do: []
 
-  defp fields([text | rest], key) when is_binary(text) do
-    if tail = fields(rest, key), do: [text | tail]
+  defp fields([text | rest], key, mode) when is_binary(text) do
+    if tail = fields(rest, key, mode), do: [{:text, text(text, mode)} | tail]
   end
 
-  defp fields([{:out, {:get, key, path}} | rest], key) do
-    if tail = fields(rest, key), do: [path | tail]
+  defp fields([{:out, {:get, key, path}} | rest], key, mode) do
+    if tail = fields(rest, key, mode), do: [path | tail]
   end
 
-  defp fields(_, _), do: nil
+  defp fields(_, _, _), do: nil
 
   defp row([], _, _), do: []
 
-  defp row([text | rest], item, context) when is_binary(text),
-    do: [text(text, context.render_mode) | row(rest, item, context)]
+  defp row([{:text, text}, [field] | rest], item, context)
+       when not is_struct(item) and is_binary(:erlang.map_get(field, item)),
+       do: [text, :erlang.map_get(field, item) | row(rest, item, context)]
+
+  defp row([{:text, text} | rest], item, context),
+    do: [text | row(rest, item, context)]
 
   defp row([[field] | rest], item, context)
        when not is_struct(item) and is_binary(:erlang.map_get(field, item)),
@@ -104,7 +129,7 @@ defmodule Solid.Renderer do
     items(values, key, entries, context.vars, context, opts, [])
   end
 
-  defp items([], _, _, vars, context, _, acc), do: {:lists.reverse(acc), %{context | vars: vars}}
+  defp items([], _, _, vars, context, _, acc), do: {:lists.reverse(acc), put_vars(context, vars)}
 
   defp items([item | rest], key, body, vars, context, opts, acc) do
     {row, vars, context} = run(body, vars, context, {key, item}, opts, [])
@@ -122,12 +147,18 @@ defmodule Solid.Renderer do
   # to trap for a simple variable.
   defp run([text, {:out, {:get, _, _} = expr} | rest], vars, context, binding, opts, acc)
        when is_binary(text) do
-    value = value(expr, vars, context, binding)
+    value = argument(expr, vars, context, binding)
 
     run(rest, vars, context, binding, opts, [
-      Argument.stringify_lookup!(value, expr, context),
+      stringify_lookup(value, expr, context),
       text(text, context.render_mode) | acc
     ])
+  end
+
+  # Emit a literal and a filtered output in the same pass.
+  defp run([text, {:out, expr} | rest], vars, %{render_mode: :mg} = context, binding, opts, acc)
+       when is_binary(text) and elem(expr, 0) == :call do
+    mg_emit(:out, expr, rest, vars, context, binding, opts, [[text] | acc])
   end
 
   defp run([text | rest], vars, context, binding, opts, acc) when is_binary(text) do
@@ -170,8 +201,8 @@ defmodule Solid.Renderer do
   # A lookup without filters cannot signal a filter error.
   defp run([{operation, {:get, _, _} = expr} | rest], vars, context, binding, opts, acc)
        when operation in [:out, :echo] do
-    value = value(expr, vars, context, binding)
-    output = Argument.stringify_lookup!(value, expr, context)
+    value = argument(expr, vars, context, binding)
+    output = stringify_lookup(value, expr, context)
     output = if operation == :echo, do: [output], else: output
 
     run(rest, vars, context, binding, opts, [output | acc])
@@ -179,8 +210,7 @@ defmodule Solid.Renderer do
 
   defp run([{operation, expr} | rest], vars, %{render_mode: :mg} = context, binding, opts, acc)
        when (operation in [:out, :echo] or elem(operation, 0) == :set) and elem(expr, 0) == :call do
-    {result, context} = mg_value(expr, vars, context, binding, :output)
-    emit(operation, result, rest, vars, context, binding, opts, acc)
+    mg_emit(operation, expr, rest, vars, context, binding, opts, acc)
   end
 
   defp run([{operation, expr} | rest], vars, context, binding, opts, acc)
@@ -208,6 +238,10 @@ defmodule Solid.Renderer do
     {result, vars, context} =
       try do
         case entry do
+          %Object{argument: arg, filters: filters} ->
+            {:ok, value, updated} = Argument.render(arg, put_vars(context, vars), filters, opts)
+            {value, updated.vars, updated}
+
           {:include, name, argument, loc} ->
             args = include_args(argument, vars, context, binding)
 
@@ -227,13 +261,25 @@ defmodule Solid.Renderer do
             run(body, vars, context, binding, opts, [])
 
           {:branch, test, yes, no} ->
-            {body, context} = branch(test, yes, no, vars, context, binding)
+            case branch(test, yes, no, vars, context, binding) do
+              [] when context.render_mode == :mg ->
+                {"", vars, context}
 
-            case body do
-              [] when context.render_mode == :mg -> {"", vars, context}
-              [] -> {[], vars, context}
-              [text] when is_binary(text) -> {[text(text, context.render_mode)], vars, context}
-              _ -> run(body, vars, context, binding, opts, [])
+              [] ->
+                {[], vars, context}
+
+              [text] = body when is_binary(text) and context.render_mode == :mg ->
+                {[body], vars, context}
+
+              [text] = body when is_binary(text) ->
+                {body, vars, context}
+
+              {:error, error} ->
+                {[text(Exception.message(error), context.render_mode)], vars,
+                 Context.put_errors(context, error)}
+
+              body ->
+                run(body, vars, context, binding, opts, [])
             end
 
           _ ->
@@ -259,17 +305,36 @@ defmodule Solid.Renderer do
     end
   end
 
-  @compile {:inline, emit: 8}
+  # Typed filters yield only numbers or strings. General filters can return
+  # arbitrary data, including tuples, and always carry their updated context.
+  @compile {:inline, mg_emit: 8, emit: 8}
+  defp mg_emit(op, expr, rest, vars, context, binding, opts, acc) do
+    case mg_value(expr, vars, context, binding, :output) do
+      {result, updated} -> emit(op, result, rest, vars, updated, binding, opts, acc)
+      result -> emit(op, result, rest, vars, context, binding, opts, acc)
+    end
+  end
+
+  @compile {:inline, stringify_lookup: 3, stringify: 2}
+  defp stringify_lookup(value, _, _) when is_binary(value), do: value
+
+  defp stringify_lookup(value, expr, context),
+    do: Argument.stringify_lookup!(value, expr, context)
+
+  defp stringify(value, _) when is_binary(value), do: value
+  defp stringify(value, _) when is_integer(value), do: Integer.to_string(value)
+  defp stringify(value, mode), do: Argument.stringify!(value, mode)
+
   defp emit(:out, value, rest, vars, context, binding, opts, acc),
     do:
       run(rest, vars, context, binding, opts, [
-        Argument.stringify!(value, context.render_mode) | acc
+        stringify(value, context.render_mode) | acc
       ])
 
   defp emit(:echo, value, rest, vars, context, binding, opts, acc),
     do:
       run(rest, vars, context, binding, opts, [
-        [Argument.stringify!(value, context.render_mode)] | acc
+        [stringify(value, context.render_mode)] | acc
       ])
 
   defp emit({:set, name}, value, rest, vars, context, binding, opts, acc),
@@ -291,13 +356,8 @@ defmodule Solid.Renderer do
     end
   end
 
-  defp do_render(%Object{argument: arg, filters: filters}, context, options) do
-    {:ok, result, context} = Argument.render(arg, context, filters, options)
-    {result, context}
-  end
-
   defp do_render(tag, context, options) when is_struct(tag) do
-    case Renderable.render(tag, context, options) do
+    case render_tag(tag, context, options) do
       {[], updated} when tag.__struct__ == Solid.Tags.IfTag and context.render_mode == :mg ->
         {"", updated}
 
@@ -326,26 +386,32 @@ defmodule Solid.Renderer do
 
   defp do_render(iolist, context, _options), do: {iolist, context}
 
+  # The implementations for these built-in tags are known at compile time.
+  @compile {:inline, render_tag: 3}
+  for tag <- [ForTag, RenderTag, IncludeTag, IfTag, AssignTag, CaptureTag] do
+    impl = Module.concat(Renderable, tag)
+
+    defp render_tag(%unquote(tag){} = tag, context, options),
+      do: unquote(impl).render(tag, context, options)
+  end
+
+  defp render_tag(tag, context, options), do: Renderable.render(tag, context, options)
+
+  @compile {:inline, branch: 6}
   defp branch({:truthy, arg}, yes, no, vars, context, binding) do
-    if value(arg, vars, context, binding), do: {yes, context}, else: {no, context}
+    if argument(arg, vars, context, binding), do: yes, else: no
   end
 
   defp branch({:compare, left, op, right, loc}, yes, no, vars, context, binding) do
     case BinaryCondition.eval_op(
-           value(left, vars, context, binding),
+           argument(left, vars, context, binding),
            op,
-           value(right, vars, context, binding),
+           argument(right, vars, context, binding),
            context.render_mode
          ) do
-      true ->
-        {yes, context}
-
-      false ->
-        {no, context}
-
-      {:error, reason} ->
-        error = %Solid.ArgumentError{message: reason, loc: loc}
-        {[Exception.message(error)], Context.put_errors(context, error)}
+      true -> yes
+      false -> no
+      {:error, reason} -> {:error, %Solid.ArgumentError{message: reason, loc: loc}}
     end
   end
 
@@ -354,6 +420,18 @@ defmodule Solid.Renderer do
                    is_tuple(value) or (is_map(value) and not is_struct(value))
 
   defp value(literal, _, _, _) when not is_tuple(literal), do: literal
+
+  defp value({:get, key, []}, _vars, _context, {key, item}) when plain(item) and not is_nil(item),
+    do: item
+
+  defp value({:get, key, keys}, vars, context, {key, item}),
+    do: lookup_item(item, key, keys, vars, context)
+
+  defp value({:get, key, []}, vars, context, binding) when binding != :include do
+    with nil <- read(context.iteration_vars, key, context),
+         nil <- read(vars, key, context),
+         do: read(context.counter_vars, key, context)
+  end
 
   # Include merges scopes at the top level, even for nil values. Choose the
   # winning key *before* walking its path, without constructing a merged map.
@@ -390,33 +468,17 @@ defmodule Solid.Renderer do
     end
   end
 
-  defp value({:get, key, []}, _vars, _context, {key, item}) when plain(item) and not is_nil(item),
-    do: item
-
-  defp value({:get, key, [field] = path}, vars, context, {key, item}) do
-    case item do
-      %{^field => value} when not is_struct(item) and plain(value) and not is_nil(value) -> value
-      _ -> lookup_item(item, key, path, vars, context)
-    end
-  end
-
-  defp value({:get, key, keys}, vars, context, {key, item}),
-    do: lookup_item(item, key, keys, vars, context)
-
-  defp value({:get, key, []}, vars, context, _binding) do
-    with nil <- read(context.iteration_vars, key, context),
-         nil <- read(vars, key, context),
-         do: read(context.counter_vars, key, context)
-  end
-
   defp value({:get, key, [field] = path}, vars, context, _binding) do
     case context.iteration_vars do
       %{^key => %{^field => value} = item}
       when not is_struct(item) and plain(value) and not is_nil(value) ->
         value
 
+      %{^key => item} ->
+        lookup_item(item, key, path, vars, context)
+
       _ ->
-        lookup(key, path, vars, context)
+        lookup_vars(key, path, vars, context)
     end
   end
 
@@ -520,61 +582,92 @@ defmodule Solid.Renderer do
       throw({:filter_error, %Solid.ArgumentError{message: Exception.message(e), loc: loc}})
   end
 
-  # Only recurse into the plan for nested calls. Most inputs are a direct
-  # lookup or a literal and cannot change the render context.
-  @compile {:inline, mg_input: 5}
-  defp mg_input(expr, vars, context, binding, next) when elem(expr, 0) == :call,
-    do: mg_value(expr, vars, context, binding, next)
-
-  defp mg_input(expr, vars, context, binding, _),
-    do: {value(expr, vars, context, binding), context}
-
-  defp mg_value({:call, fun, loc, input}, vars, context, binding, next) do
-    {:name, name} = Function.info(fun, :name)
-    {v, context} = mg_input(input, vars, context, binding, fun)
-
-    # These typed calls have identical results in both render modes.
-    case name do
-      name when is_binary(v) and name in ~w(upcase downcase capitalize size escape)a ->
-        {fun.(v), context}
-
-      :size when is_list(v) ->
-        {length(v), context}
-
-      :ceil when is_number(v) ->
-        {ceil(v), context}
-
-      :floor when is_number(v) ->
-        {floor(v), context}
-
-      name ->
-        mg_filter(name, loc, [v], context, next)
+  # Run a single-field lookup on the bound row without building a scope.
+  # Missing or nil fields can still resolve in an outer scope.
+  @compile {:inline, argument: 4, mg_call: 6}
+  defp argument({:get, key, [field] = path}, vars, context, {key, item}) do
+    case item do
+      %{^field => v} when not is_struct(item) and plain(v) and not is_nil(v) -> v
+      _ -> lookup_item(item, key, path, vars, context)
     end
   end
 
-  defp mg_value({:call, {name, fun} = op, loc, input, arg}, vars, context, binding, next) do
-    {v, context} = mg_input(input, vars, context, binding, fun)
-    a = if is_tuple(arg), do: value(arg, vars, context, binding), else: arg
+  defp argument(expr, vars, context, binding) when is_tuple(expr),
+    do: value(expr, vars, context, binding)
+
+  defp argument(literal, _, _, _), do: literal
+
+  # Every call instruction stores its input at index 3. Only a chain
+  # needs the consumer to determine whether an intermediate value is usable.
+  defp mg_value(expr, vars, context, binding, next) when elem(elem(expr, 3), 0) == :call do
+    consumer =
+      case elem(expr, 1) do
+        {_, fun} -> fun
+        fun -> fun
+      end
+
+    case mg_value(elem(expr, 3), vars, context, binding, consumer) do
+      {input, updated} ->
+        with_context(mg_call(expr, input, vars, updated, binding, next), updated)
+
+      input ->
+        mg_call(expr, input, vars, context, binding, next)
+    end
+  end
+
+  defp mg_value(expr, vars, context, binding, next) do
+    input = argument(elem(expr, 3), vars, context, binding)
+    mg_call(expr, input, vars, context, binding, next)
+  end
+
+  # A typed result must also carry any errors from earlier calls.
+  defp with_context({_, _} = result, _), do: result
+  defp with_context(result, context), do: {result, context}
+
+  # Unary operations in a cached plan are external captures. Dispatch on
+  # their names only after resolving the input.
+  defp mg_call({:call, fun, loc, _}, v, _, context, _, next) do
+    {:name, name} = Function.info(fun, :name)
+
+    case name do
+      :capitalize when is_binary(v) -> Solid.StringHelper.capitalize(v)
+      :escape when is_binary(v) -> Solid.HTML.html_escape(v)
+      :upcase when is_binary(v) -> Solid.StringHelper.upcase(v)
+      :downcase when is_binary(v) -> Solid.StringHelper.downcase(v)
+      :size when is_binary(v) -> Solid.StringHelper.grapheme_length(v)
+      :size when is_list(v) -> length(v)
+      :ceil when is_number(v) -> ceil(v)
+      :floor when is_number(v) -> floor(v)
+      _ -> mg_filter(name, loc, [v], context, next)
+    end
+  end
+
+  # Numeric calendar fields always produce a string for a clock or Unix input.
+  defp mg_call({:call, {:date, _}, _, _, format}, v, _, _, _, _)
+       when v in ["now", "today"] and DateFormat.numeric_format?(format),
+       do: DateFormat.local_field(format, :erlang.system_time(:second))
+
+  defp mg_call({:call, {:date, _}, _, _, format}, v, _, _, _, _)
+       when is_integer(v) and DateFormat.numeric_format?(format),
+       do: Solid.Filter.date(v, format)
+
+  defp mg_call({:call, {name, _} = op, loc, _, arg}, v, vars, context, binding, next) do
+    a = argument(arg, vars, context, binding)
 
     case fast_binary(op, v, a) do
       :fallback -> mg_filter(name, loc, [v, a], context, next)
-      result -> {result, context}
+      result -> result
     end
   end
 
-  defp mg_value({:call, fun, loc, input, a, b}, vars, context, binding, next) do
+  defp mg_call({:call, fun, loc, _, a, b}, v, vars, context, binding, next) do
+    a = argument(a, vars, context, binding)
+    b = argument(b, vars, context, binding)
     {:name, name} = Function.info(fun, :name)
-    {v, context} = mg_input(input, vars, context, binding, fun)
-    a = value(a, vars, context, binding)
-    b = value(b, vars, context, binding)
 
-    case name do
-      :slice when is_binary(v) and is_integer(a) and is_integer(b) and b >= 0 ->
-        {Solid.StringHelper.slice(v, a, b), context}
-
-      name ->
-        mg_filter(name, loc, [v, a, b], context, next)
-    end
+    if name == :slice and is_binary(v) and is_integer(a) and is_integer(b) and b >= 0,
+      do: Solid.StringHelper.slice(v, a, b),
+      else: mg_filter(name, loc, [v, a, b], context, next)
   end
 
   # Strict filters and overrides use the tree. A missing filter on the plan
@@ -640,6 +733,14 @@ defmodule Solid.Renderer do
     end
   end
 
+  defp scoped(item, [field], _)
+       when not is_struct(item) and plain(:erlang.map_get(field, item)) do
+    case :erlang.map_get(field, item) do
+      nil -> :next
+      value -> {:ok, value}
+    end
+  end
+
   defp scoped(item, keys, context) do
     case Solid.Matcher.Builtins.lookup(item, keys, context.matcher_options, context.render_mode) do
       {:ok, nil} -> :next
@@ -659,6 +760,9 @@ defmodule Solid.Renderer do
   defp access([first | _], [0], _) when plain(first), do: first
 
   defp access(value, [], _) when plain(value), do: value
+
+  defp access(data, [key], _) when not is_struct(data) and plain(:erlang.map_get(key, data)),
+    do: :erlang.map_get(key, data)
 
   defp access(data, [key | keys], context) when is_map_key(data, key) and not is_struct(data),
     do: access(:erlang.map_get(key, data), keys, context)

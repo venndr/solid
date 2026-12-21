@@ -307,20 +307,27 @@ defmodule Solid.Argument do
          purpose
        ) do
     variable = %Variable{identifier: "blank", original_name: "blank", accesses: [], loc: loc}
-    {value, resolved} = resolve(variable, context, opts)
+    {:ok, value, resolved} = resolve(variable, context, opts)
     error = if resolved.errors != context.errors, do: hd(resolved.errors)
     apply_filters(value, filters, resolved, opts, purpose, {:blank, error})
   end
 
+  defp do_fetch(%Literal{value: value}, context, [], _, _) when not is_struct(value),
+    do: {:ok, value, context}
+
+  defp do_fetch(arg, context, filters, opts, _) when filters in [nil, []],
+    do: resolve(arg, context, opts)
+
   defp do_fetch(arg, context, filters, opts, purpose) do
-    {value, context} = resolve(arg, context, opts)
+    {:ok, value, context} = resolve(arg, context, opts)
     apply_filters(value, filters, context, opts, purpose)
   end
 
+  @compile {:inline, resolve: 3, mixed_arguments?: 1, filter_args: 4, do_get: 3}
   defp resolve(arg, context, opts) do
     case do_get(arg, context, opts) do
-      {:ok, value, context} ->
-        {value, context}
+      {:ok, _, _} = resolved ->
+        resolved
 
       {:error, {:not_found, key}, context} ->
         context =
@@ -334,7 +341,7 @@ defmodule Solid.Argument do
             context
           end
 
-        {nil, context}
+        {:ok, nil, context}
 
       {:error, {{:protocol_not_implemented, mod}, key}, context} ->
         context =
@@ -349,7 +356,7 @@ defmodule Solid.Argument do
             context
           end
 
-        {nil, context}
+        {:ok, nil, context}
     end
   end
 
@@ -403,7 +410,9 @@ defmodule Solid.Argument do
 
     case result do
       {:ok, value} ->
-        apply_filters(value, filters, context, opts, purpose)
+        if filters == [],
+          do: {:ok, value, context},
+          else: apply_filters(value, filters, context, opts, purpose)
 
       {:error, exception, value} when context.render_mode == :mg ->
         apply_filters(value, filters, Context.put_errors(context, exception), opts, purpose)

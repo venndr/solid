@@ -32,6 +32,7 @@ defmodule Solid.MGFilter do
   # printing it or passing it to join would have raised.
   defp usable?(value, _) when is_binary(value), do: true
   defp usable?(_, :value), do: true
+  defp usable?(value, :output) when is_number(value) or is_atom(value), do: true
   defp usable?(value, :output), do: printable?(value)
 
   defp usable?(value, fun) when is_function(fun) do
@@ -49,13 +50,23 @@ defmodule Solid.MGFilter do
 
   defp usable?(_, _), do: true
 
+  @properties ~w(compact map sort sort_natural uniq where reject has find find_index)
+  # Resolve fixed-arity MG calls at compile time. Property filters and optional
+  # arities still need the caller’s options.
+  for {{name, arity}, fun} <- @filters,
+      not is_map_key(@filters, {name, arity + 1}),
+      arity == 1 or name not in @properties do
+    args = List.duplicate(Macro.var(:_, nil), arity)
+    def call(unquote(name), unquote(args) = args, _, next), do: invoke(unquote(fun), args, next)
+  end
+
   def call(name, [input | _] = args, opts, next) do
     arity = length(args)
     fun = Map.get(@filters, {name, arity})
 
     cond do
       # Keep the option-aware matcher path for struct property filters.
-      name in ~w(compact map sort sort_natural uniq where reject has find find_index) and
+      name in @properties and
         arity > 1 and matched_structs?(input) ->
         :fallback
 

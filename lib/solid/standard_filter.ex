@@ -30,6 +30,7 @@ defmodule Solid.StandardFilter do
 
   # An MG built-in that could not operate on its input can fall back
   # without invoking application code a second time.
+  @compile {:inline, dispatch: 5, custom_filter: 6}
   defp dispatch(filter, args, loc, opts, :builtin),
     do: apply_filter(__MODULE__, filter, liquid_args(args), loc, opts)
 
@@ -69,10 +70,10 @@ defmodule Solid.StandardFilter do
 
       cond do
         function_exported?(module, name, arity + 1) ->
-          apply_filter(module, filter, args ++ [opts], loc, {:custom, args})
+          call_filter(module, name, args ++ [opts], loc, {:custom, args})
 
         function_exported?(module, name, arity) ->
-          apply_filter(module, filter, args, loc)
+          call_filter(module, name, args, loc, [])
 
         true ->
           :error
@@ -80,7 +81,8 @@ defmodule Solid.StandardFilter do
     end
   end
 
-  defp apply_custom(custom, filter, args, loc, _opts), do: apply_filter(custom, filter, args, loc)
+  defp apply_custom(custom, filter, args, loc, _opts),
+    do: call_filter(custom, filter, args, loc, [])
 
   # Direct calls must report UndefinedFunctionError the same way as dynamic
   # dispatch, including when a filter calls an unsupported Access function.
@@ -143,21 +145,24 @@ defmodule Solid.StandardFilter do
 
   defp invoke(module, name, args, _opts), do: Kernel.apply(module, name, args)
 
-  defp apply_filter(module, func, args, loc, opts \\ [])
   defp apply_filter(__MODULE__, "undefined_call_error", _, _, _), do: :error
 
-  defp apply_filter(mod_or_callback, func, args, loc, opts) do
-    if is_function(mod_or_callback, 2) do
-      mod_or_callback.(func, args)
-    else
-      with {:ok, name} <- existing_function(mod_or_callback, func) do
-        if function_exported?(mod_or_callback, name, length(args)) do
-          {:ok, invoke(mod_or_callback, name, args, opts)}
-        else
-          find_correct_function(mod_or_callback, name, length(args), loc)
-        end
+  defp apply_filter(module, func, args, loc, opts) do
+    with {:ok, name} <- existing_function(module, func) do
+      if function_exported?(module, name, length(args)) do
+        call_filter(module, name, args, loc, opts)
+      else
+        find_correct_function(module, name, length(args), loc)
       end
     end
+  end
+
+  # Module names and arities are resolved before invoking application code.
+  # Callbacks receive the original string and implement their own lookup.
+  defp call_filter(mod_or_callback, func, args, loc, opts) do
+    if is_function(mod_or_callback, 2),
+      do: mod_or_callback.(func, args),
+      else: {:ok, invoke(mod_or_callback, func, args, opts)}
   rescue
     # Raised by the filter itself.
     e in ArgumentError ->
@@ -168,7 +173,8 @@ defmodule Solid.StandardFilter do
       {:error, %{e | loc: loc}}
 
     UndefinedFunctionError ->
-      find_correct_function(mod_or_callback, String.to_existing_atom(func), Enum.count(args), loc)
+      name = if is_atom(func), do: func, else: String.to_existing_atom(func)
+      find_correct_function(mod_or_callback, name, length(args), loc)
   end
 
   # Resolve the filter name to its function atom with String.to_existing_atom/1,
@@ -177,9 +183,13 @@ defmodule Solid.StandardFilter do
   # could otherwise raise a flaky ArgumentError for a perfectly valid filter.
   # Loading first keeps this an O(1) atom-table lookup and still never interns
   # arbitrary atoms from untrusted template input.
+  @names Map.new(Solid.Filter.__info__(:functions), fn {name, _} ->
+           {Atom.to_string(name), name}
+         end)
+  @compile {:inline, existing_function: 2}
   defp existing_function(module, func) do
-    Code.ensure_loaded(module)
-    {:ok, String.to_existing_atom(func)}
+    unless :erlang.module_loaded(module), do: Code.ensure_loaded(module)
+    {:ok, Map.get(@names, func) || String.to_existing_atom(func)}
   rescue
     ArgumentError -> :error
   end

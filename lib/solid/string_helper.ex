@@ -28,11 +28,11 @@ defmodule Solid.StringHelper do
   @ones 0x01_01_01_01_01_01_01
 
   def upcase(value) do
-    ascii_case(value, (128 - ?a) * @ones, (127 - ?z) * @ones, <<>>) || String.upcase(value)
+    ascii_case(value, (128 - ?a) * @ones, (127 - ?z) * @ones) || String.upcase(value)
   end
 
   def downcase(value) do
-    ascii_case(value, (128 - ?A) * @ones, (127 - ?Z) * @ones, <<>>) || String.downcase(value)
+    ascii_case(value, (128 - ?A) * @ones, (127 - ?Z) * @ones) || String.downcase(value)
   end
 
   # Adding (128 - low) sets each high bit at the first letter. Adding
@@ -43,6 +43,36 @@ defmodule Solid.StringHelper do
     letters = band(bxor(word + start, word + stop), @high_bits)
     bxor(word, bsr(letters, 2))
   end
+
+  defp ascii_case(value, start, stop) when byte_size(value) > 21,
+    do: ascii_case(value, start, stop, <<>>)
+
+  # Build short results directly without allocating a growable buffer.
+  defp ascii_case(value, start, stop) when is_binary(value) and byte_size(value) <= 7 do
+    bits = bit_size(value)
+    <<word::size(^bits)>> = value
+    if band(word, @high_bits) == 0, do: <<toggle(word, start, stop)::size(bits)>>
+  end
+
+  defp ascii_case(value, start, stop) when is_binary(value) and byte_size(value) <= 14 do
+    bits = bit_size(value) - 56
+    <<a::56, b::size(^bits)>> = value
+
+    if band(bor(a, b), @high_bits) == 0,
+      do: <<toggle(a, start, stop)::56, toggle(b, start, stop)::size(bits)>>
+  end
+
+  defp ascii_case(value, start, stop) when is_binary(value) and byte_size(value) <= 21 do
+    bits = bit_size(value) - 112
+    <<a::56, b::56, c::size(^bits)>> = value
+
+    if band(bor(bor(a, b), c), @high_bits) == 0,
+      do:
+        <<toggle(a, start, stop)::56, toggle(b, start, stop)::56,
+          toggle(c, start, stop)::size(bits)>>
+  end
+
+  defp ascii_case(_, _, _), do: nil
 
   defp ascii_case(<<a::56, b::56, rest::binary>>, start, stop, acc)
        when band(bor(a, b), @high_bits) == 0 do
@@ -79,28 +109,46 @@ defmodule Solid.StringHelper do
   def capitalize(string), do: String.capitalize(string)
 
   @spaces 0x20_20_20_20_20_20_20
-  @lower_a 0x61_61_61_61_61_61_61
 
-  defp lowercase_ascii?(<<chunk::56, rest::binary>>)
-       when band(bor(chunk, chunk - @lower_a), @high_bits) == 0,
-       do: lowercase_ascii?(rest)
+  # Use the same letter mask as ascii_case. A set high bit marks a
+  # non-ASCII byte or an uppercase letter. Leading zeroes in a short
+  # final word match neither.
+  defguardp lowercase_word(word)
+            when band(
+                   bor(word, bxor(word + (128 - ?A) * @ones, word + (127 - ?Z) * @ones)),
+                   @high_bits
+                 ) == 0
 
-  defp lowercase_ascii?(<<c, rest::binary>>) when c < 128 and c not in ?A..?Z,
-    do: lowercase_ascii?(rest)
+  defp lowercase_ascii?(<<word::56, rest::binary>>),
+    do: lowercase_word(word) and lowercase_ascii?(rest)
 
   defp lowercase_ascii?(<<>>), do: true
-  defp lowercase_ascii?(_), do: false
+
+  for bits <- [8, 16, 24, 32, 40, 48] do
+    defp lowercase_ascii?(<<word::size(unquote(bits))>>), do: lowercase_word(word)
+  end
 
   # Check seven bytes at a time (a small integer on the BEAM). The high bits
   # detect non-ASCII bytes, and subtracting a space sets a high bit for any
   # control byte. Check controls individually because CRLF is one grapheme.
-  defp ascii?(<<a::56, b::56, rest::binary>>)
-       when band(bor(bor(a, a - @spaces), bor(b, b - @spaces)), @high_bits) == 0,
-       do: ascii?(rest)
+  defguardp printable_pair(a, b)
+            when band(bor(bor(a, a - @spaces), bor(b, b - @spaces)), @high_bits) == 0
+
+  defp ascii?(<<a::56, b::56, c::56, d::56, rest::binary>>)
+       when printable_pair(a, b) and printable_pair(c, d), do: ascii?(rest)
+
+  defp ascii?(<<a::56, b::56, rest::binary>>) when printable_pair(a, b), do: ascii?(rest)
 
   defp ascii?(<<chunk::56, rest::binary>>)
        when band(bor(chunk, chunk - @spaces), @high_bits) == 0,
        do: ascii?(rest)
+
+  for bits <- [8, 16, 24, 32, 40, 48] do
+    low = band(@spaces, Integer.pow(2, bits) - 1)
+
+    defp ascii?(<<chunk::size(unquote(bits))>>)
+         when band(bor(chunk, chunk - unquote(low)), @high_bits) == 0, do: true
+  end
 
   defp ascii?(<<c, rest::binary>>) when c < 128 and c != ?\r, do: ascii?(rest)
   defp ascii?(<<>>), do: true
