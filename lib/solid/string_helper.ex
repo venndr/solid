@@ -42,6 +42,14 @@ defmodule Solid.StringHelper do
 
   def capitalize(string), do: String.capitalize(string)
 
+  @spaces 0x20_20_20_20_20_20_20
+  @high_bits 0x80_80_80_80_80_80_80
+  @lower_a 0x61_61_61_61_61_61_61
+
+  defp lowercase_ascii?(<<chunk::56, rest::binary>>)
+       when band(bor(chunk, chunk - @lower_a), @high_bits) == 0,
+       do: lowercase_ascii?(rest)
+
   defp lowercase_ascii?(<<c, rest::binary>>) when c < 128 and c not in ?A..?Z,
     do: lowercase_ascii?(rest)
 
@@ -51,8 +59,10 @@ defmodule Solid.StringHelper do
   # Check seven bytes at a time (a small integer on the BEAM). The high bits
   # detect non-ASCII bytes, and subtracting a space sets a high bit for any
   # control byte. Check controls individually because CRLF is one grapheme.
-  @spaces 0x20_20_20_20_20_20_20
-  @high_bits 0x80_80_80_80_80_80_80
+  defp ascii?(<<a::56, b::56, rest::binary>>)
+       when band(bor(bor(a, a - @spaces), bor(b, b - @spaces)), @high_bits) == 0,
+       do: ascii?(rest)
+
   defp ascii?(<<chunk::56, rest::binary>>)
        when band(bor(chunk, chunk - @spaces), @high_bits) == 0,
        do: ascii?(rest)

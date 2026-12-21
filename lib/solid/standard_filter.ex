@@ -286,14 +286,19 @@ defmodule Solid.StandardFilter do
 
   @empty_values [nil, false, [], "", %{}, %Empty{}, %Blank{}]
 
-  @spec default(any, any, map) :: any
-  def default(input, value \\ "", opts \\ %{}) do
-    allow_false = opts["allow_false"] || false
+  @spec default(any) :: any
+  def default(input), do: default(input, "")
 
-    case {input, value, allow_false} do
-      {false, _, true} -> false
-      {input, _, _} when input in @empty_values -> value
-      _ -> input
+  @spec default(any, any) :: any
+  def default(input, value) when input in @empty_values, do: value
+  def default(input, _value), do: input
+
+  @spec default(any, any, map) :: any
+  def default(input, value, opts) do
+    if opts["allow_false"] === true and input === false do
+      false
+    else
+      default(input, value)
     end
   end
 
