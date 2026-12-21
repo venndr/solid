@@ -41,13 +41,22 @@ defmodule Solid.Lexer do
   @spec tokenize_object(ParserContext.t()) ::
           {:ok, tokens, ParserContext.t()}
           | {:error, reason :: binary, rest :: binary, loc}
-  def tokenize_object(%ParserContext{rest: "{{" <> text, line: line, column: column} = context) do
+  def tokenize_object(%ParserContext{rest: text, line: line, column: column} = context) do
+    with {:ok, tokens, text, line, column} <- tokenize_object(text, line, column) do
+      {:ok, tokens, %{context | rest: text, line: line, column: column}}
+    end
+  end
+
+  @doc false
+  @spec tokenize_object(binary, line, column) ::
+          {:ok, tokens, binary, line, column} | {:error, binary, binary, loc}
+  def tokenize_object("{{" <> text, line, column) do
     # The actual whitespace control is handled elsewhere
     {text, column} = drop_trim_marker(text, column + 2)
 
     with {:ok, acc, text, line, column} <- tokenize(text, line, column, []),
          {:ok, text, line, column} <- object_end(text, line, column) do
-      {:ok, acc, %{context | rest: text, line: line, column: column}}
+      {:ok, acc, text, line, column}
     end
   end
 

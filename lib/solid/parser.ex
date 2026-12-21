@@ -34,31 +34,43 @@ defmodule Solid.Parser do
   end
 
   # While rendering a partial, text and simple objects can go straight
-  # into the plan. Resume the regular parser at the first other entry,
-  # preserving the source position and avoiding another pass over the prefix.
+  # into the plan. Carry the source position separately and only construct
+  # a parser context if we have to resume the regular parser at another entry.
   @doc false
-  def parse_partial(text, output), do: parse_partial(context(text, []), output, [])
+  def parse_partial(text, output) do
+    parse_partial(text, 1, 1, :persistent_term.get({__MODULE__, :patterns}), output, [])
+  end
 
-  defp parse_partial(%{rest: ""}, _, acc), do: {:ok, acc, []}
-  defp parse_partial(%{rest: "{%" <> _} = context, _, acc), do: parse_rest(context, acc)
+  defp parse_partial("", _, _, _, _, acc), do: {:ok, acc, []}
 
-  defp parse_partial(%{rest: "{{" <> _} = context, output, acc) do
-    with {:ok, tokens, next} <- Lexer.tokenize_object(context),
+  defp parse_partial("{%" <> _ = text, line, col, patterns, _, acc),
+    do: parse_rest(text, line, col, patterns, acc)
+
+  defp parse_partial("{{" <> _ = text, line, col, patterns, output, acc) do
+    with {:ok, tokens, rest, next_line, next_col} <- Lexer.tokenize_object(text, line, col),
          {:out, _} = entry <- output.(tokens) do
-      parse_partial(next, output, [entry | acc])
+      parse_partial(rest, next_line, next_col, patterns, output, [entry | acc])
     else
-      _ -> parse_rest(context, acc)
+      _ -> parse_rest(text, line, col, patterns, acc)
     end
   end
 
-  defp parse_partial(context, output, acc) do
-    case text(context, true) do
-      {:text, "", context} -> parse_partial(context, output, acc)
-      {:text, text, context} -> parse_partial(context, output, [text | acc])
+  defp parse_partial(text, line, col, patterns, output, acc) do
+    case split_text(text, line, col, patterns, true) do
+      {"", rest, line, col} -> parse_partial(rest, line, col, patterns, output, acc)
+      {text, rest, line, col} -> parse_partial(rest, line, col, patterns, output, [text | acc])
     end
   end
 
-  defp parse_rest(context, acc) do
+  defp parse_rest(text, line, col, patterns, acc) do
+    context = %ParserContext{
+      rest: text,
+      line: line,
+      column: col,
+      mode: :normal,
+      patterns: patterns
+    }
+
     with {:ok, tree} <- parse(context, [], []), do: {:ok, acc, tree}
   end
 
@@ -210,17 +222,22 @@ defmodule Solid.Parser do
   # Whitespace immediately before a left-trimming delimiter (`{%-`/`{{-`) is
   # stripped; before a plain delimiter or end of input it is kept.
   defp text(context, top_level) do
-    rest = context.rest
-    {delimiter_pattern, newline_pattern} = patterns(context)
+    {text, rest, line, column} =
+      split_text(context.rest, context.line, context.column, patterns(context), top_level)
 
+    {:text, text, %{context | rest: rest, line: line, column: column}}
+  end
+
+  defp split_text(rest, line, column, {delimiter_pattern, newline_pattern}, top_level) do
     case :binary.match(rest, delimiter_pattern) do
       # Only nested parsing and callers of parse_liquid_entry/1 consume
       # the location after the last text node.
       :nomatch when top_level ->
-        {:text, rest, %{context | rest: ""}}
+        {rest, "", line, column}
 
       :nomatch ->
-        {:text, rest, advance_text(%{context | rest: ""}, rest, byte_size(rest), newline_pattern)}
+        {line, column} = advance_text(line, column, rest, byte_size(rest), newline_pattern)
+        {rest, "", line, column}
 
       {pos, 2} ->
         chunk = binary_part(rest, 0, pos)
@@ -232,21 +249,22 @@ defmodule Solid.Parser do
             _ -> chunk
           end
 
-        {:text, text, advance_text(%{context | rest: new_rest}, chunk, pos, newline_pattern)}
+        {line, column} = advance_text(line, column, chunk, pos, newline_pattern)
+        {text, new_rest, line, column}
     end
   end
 
   # Advance line/column past a fully-consumed `chunk` of `size` bytes. Every byte
   # counts as one column (matching the previous byte-at-a-time behaviour) and a
   # newline resets the column to 1.
-  defp advance_text(context, chunk, size, newline_pattern) do
+  defp advance_text(line, column, chunk, size, newline_pattern) do
     case :binary.matches(chunk, newline_pattern) do
       [] ->
-        %{context | column: context.column + size}
+        {line, column + size}
 
       newlines ->
         {last, 1} = List.last(newlines)
-        %{context | line: context.line + length(newlines), column: size - last}
+        {line + length(newlines), size - last}
     end
   end
 
