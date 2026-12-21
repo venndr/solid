@@ -73,6 +73,33 @@ defmodule Solid.RenderPlanTest do
     assert {:ok, [[["once", []]]], []} = Solid.render(page, %{})
   end
 
+  test "loop paths use current assigns, enclosing rows and the original offset register" do
+    data = %{
+      "batches" => [%{"rows" => %{"a" => [1, 2, 3]}}, %{"rows" => %{"a" => [4, 5, 6]}}],
+      "key" => "a",
+      "rows" => %{"a" => [7, 8, 9]}
+    }
+
+    for path <- ["batch.rows.a", "rows[key]", "rows.a"] do
+      {:ok, result, []} =
+        compare(
+          "{% for batch in batches %}{% assign rows = batch.rows %}" <>
+            "{% for i in #{path} limit: 1 %}{{ forloop.name }}={{ i }}{% endfor %}" <>
+            "{% for i in #{path} offset: continue %}{{ i }}{% endfor %}{% endfor %}",
+          data
+        )
+
+      assert IO.iodata_to_binary(result) == "i-#{path}=123i-#{path}=456"
+    end
+  end
+
+  test "loop lookups preserve empty, scalar, range and virtual map values" do
+    for data <- [%{}, %{"rows" => nil}, %{"rows" => false}, %{"rows" => 1}, %{"rows" => 2..4}],
+        path <- ["rows", "size", "first", "missing"] do
+      compare("{% for i in #{path} %}{{ forloop.name }}{% else %}empty{% endfor %}", data)
+    end
+  end
+
   test "static rows and literal ranges preserve loop exits, offsets and surrounding scope" do
     for range <- ["(1..3)", "(3..1)", "(-2..0) reversed", "items", "items limit: 1"],
         row <- [

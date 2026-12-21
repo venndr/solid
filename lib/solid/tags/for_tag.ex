@@ -113,14 +113,22 @@ defmodule Solid.Tags.ForTag do
       do_for(values, tag, name, context, options)
     end
 
-    def render(tag, context, options) do
-      for_name = "#{tag.variable.identifier}-#{tag.enumerable}"
+    def render(%{enumerable: {:variable, name, lookup}} = tag, context, options) do
+      value = Solid.Renderer.lookup_variable(lookup, context)
+      render_values(value, tag, name, context, options)
+    end
 
-      with {:ok, enumerable, context} <- enumerable(tag.enumerable, context, options),
-           {:ok, enumerable, context} <-
-             apply_parameters(enumerable, tag, for_name, context, options) do
-        do_for(enumerable, tag, for_name, context, options)
-      else
+    def render(tag, context, options) do
+      name = "#{tag.variable.identifier}-#{tag.enumerable}"
+      {:ok, value, context} = Argument.get(tag.enumerable, context, [], options)
+      render_values(value, tag, name, context, options)
+    end
+
+    defp render_values(value, tag, name, context, options) do
+      case apply_parameters(enumerable(value), tag, name, context, options) do
+        {:ok, values, context} ->
+          do_for(values, tag, name, context, options)
+
         {:error, message, context} ->
           exception = %Solid.ArgumentError{loc: tag.loc, message: message}
           context = Solid.Context.put_errors(context, exception)
@@ -204,25 +212,13 @@ defmodule Solid.Tags.ForTag do
       }
     end
 
-    defp enumerable(enumerable, context, options) do
-      {:ok, enumerable, context} = Argument.get(enumerable, context, [], options)
-      enumerable = enumerable || []
+    defp enumerable(value) when is_list(value) or (is_map(value) and not is_struct(value)),
+      do: value
 
-      case enumerable do
-        enumerable
-        when is_list(enumerable) or (is_map(enumerable) and not is_struct(enumerable)) ->
-          {:ok, enumerable, context}
-
-        %Range{first: first, last: last} when first <= last ->
-          {:ok, first..last, context}
-
-        %Range{} ->
-          {:ok, [], context}
-
-        other ->
-          {:ok, [other], context}
-      end
-    end
+    defp enumerable(%Range{first: first, last: last}) when first <= last, do: first..last
+    defp enumerable(%Range{}), do: []
+    defp enumerable(value) when value in [nil, false], do: []
+    defp enumerable(value), do: [value]
 
     defp apply_parameters(enumerable, %{parameters: params} = tag, for_name, context, _options)
          when is_list(enumerable) and map_size(params) == 0 do

@@ -12,6 +12,9 @@ defmodule Solid.Renderer do
     {output, put_vars(context, vars)}
   end
 
+  # A for tag enters with the current assigns already in the context.
+  def lookup_variable(lookup, context), do: value(lookup, context.vars, context, nil)
+
   @compile {:inline, put_vars: 2}
   defp put_vars(%{vars: vars} = context, vars), do: context
   defp put_vars(context, vars), do: %{context | vars: vars}

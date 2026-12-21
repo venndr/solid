@@ -288,6 +288,16 @@ defmodule Solid.RenderPlan do
         name = "#{tag.variable.identifier}-#{tag.enumerable}"
         %{prepared | enumerable: {:range, name, first, last}}
 
+      %Variable{} = variable when is_binary(tag.variable.identifier) ->
+        case argument(variable) do
+          :unsupported ->
+            prepared
+
+          lookup ->
+            name = "#{tag.variable.identifier}-#{variable}"
+            %{prepared | enumerable: {:variable, name, lookup}}
+        end
+
       _ ->
         prepared
     end
