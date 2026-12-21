@@ -97,6 +97,35 @@ defmodule Solid.RenderingTest do
     assert Agent.get(files, & &1) == []
   end
 
+  test "include reads the current source for each iteration and each new render" do
+    prepared = Solid.FileSystem.prepare(%{"card" => "b{{ x }}"})
+    sources = ["a{{ x }}", "a{{ x }}", prepared["card"], "c{{ x }}", "a{{ x }}", ""]
+    files = start_supervised!({Agent, fn -> sources end})
+    template = Solid.parse!("{% for i in xs %}{% include 'card', x: i %}{% endfor %}")
+    opts = [file_system: {PartialFiles, files}]
+
+    assert IO.iodata_to_binary(Solid.render!(template, %{"xs" => [1, 2, 3]}, opts)) == "a1a2b3"
+    assert IO.iodata_to_binary(Solid.render!(template, %{"xs" => [4, 5, 6]}, opts)) == "c4a5"
+    assert Agent.get(files, & &1) == []
+  end
+
+  test "prepared files keep matcher, filter override and strict mode decisions at render time" do
+    template = Solid.parse!("{% include 'card' %}")
+    prepared = Solid.FileSystem.prepare(%{"card" => "{{ name | upcase }}"})
+    files = start_supervised!({Agent, fn -> List.duplicate(prepared["card"], 4) end})
+    opts = [file_system: {PartialFiles, files}]
+    data = %{"name" => "Pat"}
+
+    assert [[["PAT"]]] = Solid.render!(template, data, opts)
+    assert [[["REPLACED"]]] = Solid.render!(template, data, [matcher_module: Override] ++ opts)
+
+    assert [[["override(Pat)"]]] =
+             Solid.render!(template, data, [custom_filters: Override] ++ opts)
+
+    assert {:error, [%Solid.UndefinedVariableError{original_name: "name"}], [[[""]]]} =
+             Solid.render(template, %{}, [strict_variables: true] ++ opts)
+  end
+
   test "missing fields and nil fall through to lower scopes while false shadows them" do
     template = Solid.parse!("{% for x in items %}{{ x.a }}:{{ x.b }};{% endfor %}")
 

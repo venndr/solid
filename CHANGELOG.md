@@ -4,6 +4,8 @@
 
 * Support the legacy `include` tag with dynamic partial names, named arguments,
   `with` and `for` bindings, and access to the caller's variables
+* Add `Solid.FileSystem.prepare/1` for in-memory file systems that reuse
+  partials across renders
 
 ## Bug fixes
 
@@ -14,6 +16,8 @@
 
 ## Performance
 
+* Reuse parsed partials within a render and avoid copying the caller's
+  variables for read-only includes. Each invocation still reads the file system.
 * Prepare lookups, built-in filters and simple loops when parsing a template
   to reduce repeated work and allocations during rendering
 * Speed up string filters on ASCII text while preserving Unicode grapheme boundaries

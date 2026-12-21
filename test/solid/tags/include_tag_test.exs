@@ -76,6 +76,86 @@ defmodule Solid.Tags.IncludeTagTest do
     assert render(source, data, files) == "1:a/assigned/arg/root;2:b/assigned/arg/root;"
   end
 
+  test "include resolves a shadowed key before looking up its fields, even for nil and false" do
+    files = %{
+      "row" =>
+        "{{ item.title }}:{{ flag }}:{{ label }}:{{ parent.item.title }}:{{ forloop.index }};"
+    }
+
+    data = %{
+      "item" => %{"title" => "original"},
+      "flag" => true,
+      "label" => "original",
+      "items" => [%{"title" => "one"}, %{}, nil]
+    }
+
+    source = """
+    {%- assign label = nil -%}
+    {%- assign flag = false -%}
+    {%- for item in items -%}
+      {%- include 'row', item: parent.item, flag: true, label: 'arg' -%}
+    {%- endfor -%}
+    """
+
+    for templates <- [files, Solid.FileSystem.prepare(files)] do
+      assert render(source, data, templates) ==
+               "one:false::original:1;:false::original:2;:false::original:3;"
+    end
+  end
+
+  test "a nested partial keeps assignments, counters and loop exits local to each row" do
+    files = %{
+      "row" => "{% assign inside = item %}{% include 'child' %}{% break %}unreachable",
+      "child" => "{{ inside }}:{{ parent.inside }}:{% increment n %};"
+    }
+
+    source = "{% include 'row' for items as item %}{{ inside }}{% increment n %}"
+    data = %{"items" => ~w(a b)}
+
+    for templates <- [files, Solid.FileSystem.prepare(files)] do
+      assert render(source, data, templates) == "a::0;b::0;0"
+    end
+  end
+
+  test "include for respects shadowing and keeps a separate output list for each item" do
+    files = %{"row" => "{{ item.title }};", "name" => "{{ parent.name }};"}
+
+    data = %{
+      "name" => "root",
+      "item" => %{"title" => "input"},
+      "items" => [%{"title" => "A"}, %{"title" => false}, %{}, nil, %{"title" => 42}],
+      "outer" => [%{"title" => "outer"}]
+    }
+
+    page = Solid.parse!("{% include 'row' for items as item, item: item %}")
+    assigned = "{% assign item = nil %}{% include 'row' for items as item %}"
+    loop = "{% for item in outer %}{% include 'row' for items as item %}{% endfor %}"
+
+    for templates <- [files, Solid.FileSystem.prepare(files)] do
+      assert {:ok, [[["A", ";"], ["false", ";"], ["", ";"], ["", ";"], ["42", ";"]]], []} =
+               Solid.render(page, data, file_system: {Files, templates})
+
+      assert render(assigned, data, templates) == ";;;;;"
+      assert render(loop, data, templates) == String.duplicate("outer;", 5)
+
+      assert render("{% include 'name' for items as parent %}", data, templates) ==
+               String.duplicate("root;", 5)
+    end
+  end
+
+  test "include for keeps errors in source order across rows" do
+    files = %{"row" => "{{ 8 | divided_by: item }}:{{ 9 | modulo: item }};"}
+    page = Solid.parse!("{% include 'row' for numbers as item %}")
+
+    for templates <- [files, Solid.FileSystem.prepare(files)] do
+      assert {:ok, [[first, ["4", ":", "1", ";"], last]], errors} =
+               Solid.render(page, %{"numbers" => [0, 2, 0]}, file_system: {Files, templates})
+
+      assert first == last
+      assert Enum.map(errors, & &1.loc.column) == [8, 35, 8, 35]
+    end
+  end
+
   test "an unaliased with binding uses the partial basename and for iterates over a list" do
     files = %{"menu/card" => "{{card.title}}"}
     data = %{"items" => [%{"title" => "Tea"}, %{"title" => "Coffee"}]}
@@ -158,6 +238,44 @@ defmodule Solid.Tags.IncludeTagTest do
 
     assert {:ok, [[]], [%Solid.TemplateError{}]} =
              Solid.render(template, %{}, file_system: {Files, files}, cache_module: Cache)
+  end
+
+  test "prepared files still honor the caller's tags and conditional filter setting" do
+    files =
+      Solid.FileSystem.prepare(%{
+        "custom" => "{% current_line %}",
+        "restricted" => "{% echo 'ok' %}",
+        "conditional" => "{% if names | size > 1 %}yes{% endif %}"
+      })
+
+    tags = Map.put(Solid.Tag.default_tags(), "current_line", CustomTags.CurrentLine)
+    assert render("{% include 'custom' %}", %{}, files, tags: tags) == "1"
+    assert render("{% include 'restricted' %}", %{}, files) == "ok"
+
+    page = Solid.parse!("{% include 'restricted' %}", tags: Map.delete(tags, "echo"))
+
+    assert {:ok, [[]], [%Solid.TemplateError{}]} =
+             Solid.render(page, %{}, file_system: {Files, files})
+
+    data = %{"names" => ~w(a b)}
+    source = "{% include 'conditional' %}"
+    assert render(source, data, files, filters_in_conditional_tags: true) == "yes"
+
+    assert {:ok, [[]], [%Solid.TemplateError{}]} =
+             Solid.render(Solid.parse!(source), data, file_system: {Files, files})
+  end
+
+  test "prepared files use the same external cache keys and calls as raw sources" do
+    source = "{% include 'item' %}"
+    files = %{"item" => "{{ name }}"}
+    assert render(source, %{"name" => "one"}, files, cache_module: Cache) == "one"
+    assert_received {:get, key}
+    assert_received {:put, ^key}
+
+    prepared = Solid.FileSystem.prepare(files)
+    assert render(source, %{"name" => "two"}, prepared, cache_module: Cache) == "two"
+    assert_received {:get, ^key}
+    refute_received {:put, _}
   end
 
   test "cached partials respect the conditional filter setting" do

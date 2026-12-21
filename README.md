@@ -155,8 +155,9 @@ and pass the resulting map as the `:tags` option to `Solid.parse/2`.
 
 ### In-memory partials
 
-To avoid file reads during rendering, load the sources into a map once
-and pass it as the file system instance. Both tags can use the same map.
+To avoid file reads during rendering, load the sources into a map once.
+If the same templates serve many requests, call `Solid.FileSystem.prepare/1`
+when you build the map. Both `include` and `render` can use it.
 
 ```elixir
 defmodule MemoryFileSystem do
@@ -167,26 +168,38 @@ defmodule MemoryFileSystem do
     name = if String.ends_with?(name, ".liquid"), do: name, else: name <> ".liquid"
 
     case Map.fetch(templates, name) do
-      {:ok, source} -> {:ok, source}
+      {:ok, value} -> {:ok, value}
       :error -> {:error, %Solid.FileSystem.Error{reason: "No such template '#{name}'"}}
     end
   end
 end
 
-templates = %{"header.liquid" => "<h1>{{ title }}</h1>"}
+sources = %{"header.liquid" => "<h1>{{ title }}</h1>"}
+templates = Solid.FileSystem.prepare(sources)
 page = Solid.parse!("{% include 'header' %}")
 opts = [file_system: {MemoryFileSystem, templates}]
 Solid.render!(page, %{"title" => "Welcome"}, opts) |> IO.iodata_to_binary()
 # => "<h1>Welcome</h1>"
 ```
 
-The map holds template source. To skip repeated parsing as well, use a cache.
+The prepared map holds the source and its parse result. Each render still
+uses the current data. Rebuild the map when the templates change. Solid
+reports syntax errors when a partial is used and parses the original source
+if the caller uses different tags or enables filters in conditions.
+
+You can also pass `sources` directly if you use the templates only once.
 
 ## Caching
 
-Both `render` and `include` read the current source on every invocation.
-To reuse parsed partials, supply a cache adapter implementing `Solid.Caching`.
-The default is `Solid.Caching.NoCache`.
+Both tags call `read_template_file/2` on every invocation. With default
+settings, Solid can reuse the parse result of identical sources within one
+render, including repeated calls in a loop. It retains up to 32 sources
+and clears them at the end of the render. Set
+`cache_module: Solid.Caching.NoCache` to skip this reuse for source strings.
+
+To share parsed templates across renders with an external cache, supply an
+adapter implementing `Solid.Caching`. Solid looks up each source in that
+cache even when the file system returns a prepared value.
 
 If you want to use for example [Cachex](https://github.com/whitfin/cachex) for that such implemention would look like:
 

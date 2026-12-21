@@ -143,7 +143,10 @@ defmodule Solid do
 
   - `file_system`: a tuple of {FileSystemModule, options} for the `render` and legacy `include` tags. The default `Solid.BlankFileSystem` returns an error. Use `Solid.LocalFileSystem` or implement `Solid.FileSystem` to supply partials.
 
-  - `cache_module`: a `Solid.Caching` adapter for parsed partials. Defaults to `Solid.Caching.NoCache`.
+  - `cache_module`: a `Solid.Caching` adapter for parsed partials. By default, identical
+    sources can share a parse result within a render. Pass `Solid.Caching.NoCache` to
+    parse each returned source string separately. For an in-memory file system,
+    see `Solid.FileSystem.prepare/1`.
 
   - `custom_filters`: a module name where additional filters are defined. The base filters (those from `Solid.StandardFilter`) still can be used, however, custom filters always take precedence. May also be a function that receives the filter name and the arguments and must return `{:ok, term} | :error`.
 
@@ -168,17 +171,16 @@ defmodule Solid do
     {:ok, [text], []}
   end
 
-  def render(%Template{tags: tags} = template, context = %Context{}, options) do
-    matcher_module = Keyword.get(options, :matcher_module, Solid.Matcher)
-    context = %{context | matcher_module: matcher_module, tags: tags}
+  def render(%Template{tags: tags} = template, data, options) do
+    {matcher, options} = render_options(options)
 
-    # Resolve the custom filters once per render instead of once per filter call
-    options =
-      Keyword.put_new_lazy(options, :custom_filters, fn ->
-        Application.get_env(:solid, :custom_filters, Solid.StandardFilter)
-      end)
+    context =
+      case data do
+        %Context{} -> %{data | matcher_module: matcher, tags: tags, partials: nil}
+        _ -> %Context{counter_vars: data, matcher_module: matcher, tags: tags}
+      end
 
-    entries = RenderPlan.select(template, context, options)
+    {entries, context} = RenderPlan.select(template, context, options)
     {result, context} = Renderer.render(entries, context, options)
 
     process_result(result, context, options)
@@ -187,12 +189,21 @@ defmodule Solid do
       process_result(result, context, options)
   end
 
-  def render(%Template{} = template, hash, options) do
-    render(template, %Context{counter_vars: hash}, options)
-  end
-
   def render(text, context = %Context{}, options) do
     Renderer.render(List.wrap(text), context, options)
+  end
+
+  # Resolve the caller's options once, including for any nested partials.
+  defp render_options([]), do: {Solid.Matcher, default_filters([])}
+  defp render_options([{:file_system, _}] = opts), do: {Solid.Matcher, default_filters(opts)}
+
+  defp render_options(opts) do
+    matcher = Keyword.get(opts, :matcher_module, Solid.Matcher)
+    {matcher, if(Keyword.has_key?(opts, :custom_filters), do: opts, else: default_filters(opts))}
+  end
+
+  defp default_filters(opts) do
+    [{:custom_filters, Application.get_env(:solid, :custom_filters, Solid.StandardFilter)} | opts]
   end
 
   defp process_result(result, %{errors: []}, _options), do: {:ok, result, []}

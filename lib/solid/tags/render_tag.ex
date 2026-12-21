@@ -86,7 +86,7 @@ defmodule Solid.Tags.RenderTag do
   defimpl Solid.Renderable do
     def render(tag, context, options) do
       case Partial.load(tag.template, tag.loc, context, options) do
-        {:ok, template, options} ->
+        {:ok, template, context, options} ->
           {inner_contexts, context} = build_contexts(tag.arguments, context, options)
 
           Enum.map_reduce(inner_contexts, context, fn inner, context ->

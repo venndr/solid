@@ -16,9 +16,30 @@ defmodule Solid.FileSystem do
   This will render the template with a LocalFileSystem implementation rooted at 'template_path'.
   """
 
-  # Called by Solid to retrieve a template file
+  defmodule Prepared do
+    @moduledoc false
+    @enforce_keys [:source, :result]
+    defstruct [:source, :result]
+  end
+
+  @opaque prepared :: %Prepared{source: binary(), result: term()}
+
   @callback read_template_file(binary(), options :: any()) ::
-              {:ok, String.t()} | {:error, Exception.t()}
+              {:ok, String.t() | prepared()} | {:error, Exception.t()}
+
+  @doc """
+  Prepare a map of partial sources once for an in-memory file system.
+
+  Use the result in place of the source map. The file system still looks up
+  each requested name and returns `{:ok, value}`. Solid evaluates the current
+  data on every render and reports syntax errors when the partial is used.
+  """
+  @spec prepare(%{binary() => binary()}) :: %{binary() => prepared()}
+  def prepare(templates) do
+    Map.new(templates, fn {name, source} ->
+      {name, %Prepared{source: source, result: Solid.Partial.compile(source)}}
+    end)
+  end
 
   defmodule Error do
     @type t :: %__MODULE__{}

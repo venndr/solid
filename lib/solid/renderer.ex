@@ -9,8 +9,49 @@ defmodule Solid.Renderer do
   @spec render(list(), Context.t(), keyword()) :: {iolist(), Context.t()}
   def render(entries, context, options) do
     {output, vars, context} = run(entries, context.vars, context, nil, options, [])
-    {output, %{context | vars: vars}}
+    {output, put_vars(context, vars)}
   end
+
+  @compile {:inline, put_vars: 2}
+  defp put_vars(%{vars: vars} = context, vars), do: context
+  defp put_vars(context, vars), do: %{context | vars: vars}
+
+  # A partial consisting only of output and branches can read directly from
+  # the caller's scopes. It cannot change assignments or control flow.
+  def render_include(entries, args, context, options) do
+    {text, _, context} = run(entries, args, context, :include, options, [])
+    {text, context}
+  end
+
+  # A partial interpolating only the bound value can build each output
+  # row in order, without a new scope or a reversed intermediate list.
+  def render_rows(values, key, entries, context, opts) do
+    case fields(entries, key) do
+      nil -> render_items(values, key, entries, context, opts)
+      fields -> {:lists.map(&row(fields, &1), values), context}
+    end
+  end
+
+  defp fields([], _), do: []
+
+  defp fields([text | rest], key) when is_binary(text) do
+    if tail = fields(rest, key), do: [text | tail]
+  end
+
+  defp fields([{:out, {:get, key, path}} | rest], key) do
+    if tail = fields(rest, key), do: [path | tail]
+  end
+
+  defp fields(_, _), do: nil
+
+  defp row([], _), do: []
+  defp row([text | rest], item) when is_binary(text), do: [text | row(rest, item)]
+
+  defp row([[field] | rest], item)
+       when not is_struct(item) and is_binary(:erlang.map_get(field, item)),
+       do: [:erlang.map_get(field, item) | row(rest, item)]
+
+  defp row([path | rest], item), do: [Argument.stringify!(access(item, path)) | row(rest, item)]
 
   # Only fully prepared loops without references to forloop use this path.
   # Passing the current binding directly avoids two map updates per item.
@@ -54,6 +95,18 @@ defmodule Solid.Renderer do
     {result, vars, context} =
       try do
         case entry do
+          {:include, name, argument, loc} ->
+            args =
+              case argument do
+                nil -> %{}
+                {key, expr} -> %{key => value(expr, vars, context, binding)}
+              end
+
+            {result, context} =
+              IncludeTag.render_partial(name, args, loc, put_vars(context, vars), opts)
+
+            {List.wrap(result), vars, context}
+
           {:branch, test, yes, no} ->
             {body, context} = branch(test, yes, no, vars, context, binding)
 
@@ -64,7 +117,7 @@ defmodule Solid.Renderer do
             end
 
           _ ->
-            {result, context} = do_render(entry, %{context | vars: vars}, opts)
+            {result, context} = do_render(entry, put_vars(context, vars), opts)
             {result, context.vars, context}
         end
       catch
@@ -136,6 +189,27 @@ defmodule Solid.Renderer do
                    is_tuple(value) or (is_map(value) and not is_struct(value))
 
   defp value(literal, _, _, _) when not is_tuple(literal), do: literal
+
+  # Include merges scopes at the top level, even for nil values. Choose the
+  # winning key *before* walking its path, without constructing a merged map.
+  defp value({:get, "parent", path}, _, context, :include),
+    do: access(context.counter_vars, path)
+
+  defp value({:get, key, path}, args, context, :include) do
+    cond do
+      is_map_key(context.iteration_vars, key) ->
+        access(:erlang.map_get(key, context.iteration_vars), path)
+
+      is_map_key(context.vars, key) ->
+        access(:erlang.map_get(key, context.vars), path)
+
+      is_map_key(args, key) ->
+        access(:erlang.map_get(key, args), path)
+
+      true ->
+        fetch(context.counter_vars, key, path)
+    end
+  end
 
   defp value({:get, key, []}, _vars, _context, {key, item}) when plain(item) and not is_nil(item),
     do: item

@@ -5,7 +5,17 @@ defmodule Solid.RenderPlan do
   # reporting and filter overrides. Prepared entries resolve only syntax and
   # built-in filter arities. Their values always come from the current render.
   alias Solid.{AccessLiteral, AccessVariable, Literal, Object, StandardFilter, Text, Variable}
-  alias Solid.Tags.{AssignTag, CaptureTag, CaseTag, EchoTag, ForTag, IfTag, TablerowTag}
+
+  alias Solid.Tags.{
+    AssignTag,
+    CaptureTag,
+    CaseTag,
+    EchoTag,
+    ForTag,
+    IfTag,
+    IncludeTag,
+    TablerowTag
+  }
 
   @type t :: [term()]
 
@@ -26,17 +36,43 @@ defmodule Solid.RenderPlan do
       when is_list(plan) and context.matcher_module == Solid.Matcher and
              ordinary_map(context.counter_vars) and ordinary_map(context.vars) and
              ordinary_map(context.iteration_vars) do
-    if !opts[:strict_variables] and !opts[:strict_filters] and !Keyword.has_key?(opts, :scopes) and
-         standard_filters?(opts[:custom_filters]) and
-         Solid.Matcher.impl_for(0) == Solid.Matcher.Any and
-         Solid.Matcher.impl_for(0.0) == Solid.Matcher.Any do
-      plan
+    with true <- context.tags == Solid.Tag.default_tags(),
+         true <- Solid.Matcher.impl_for(0) == Solid.Matcher.Any,
+         true <- Solid.Matcher.impl_for(0.0) == Solid.Matcher.Any,
+         partials when partials != :fallback <- options(opts, nil) do
+      {plan, %{context | partials: partials}}
     else
-      tree
+      _ -> {tree, context}
     end
   end
 
-  def select(template, _, _), do: template.parsed_template
+  def select(template, context, _), do: {template.parsed_template, context}
+
+  # Resolve the file system and check the options once per render. Custom
+  # caches and non-default parser settings use the regular partial loader.
+  defp options([], :external), do: nil
+  defp options([], partials), do: partials
+  defp options([{:scopes, _} | _], _), do: :fallback
+
+  defp options([{:custom_filters, filters} | rest], partials) do
+    if standard_filters?(filters), do: options(rest, partials), else: :fallback
+  end
+
+  defp options([{mode, flag} | _], _)
+       when mode in [:strict_variables, :strict_filters] and flag not in [nil, false],
+       do: :fallback
+
+  defp options([{:filters_in_conditional_tags, flag} | rest], partials) when flag in [false, nil],
+    do: options(rest, partials)
+
+  defp options([{:file_system, {module, instance}} | rest], nil),
+    do: options(rest, {module, instance, %{}})
+
+  defp options([{key, _} | rest], _)
+       when key in [:cache_module, :file_system, :filters_in_conditional_tags],
+       do: options(rest, :external)
+
+  defp options([_ | rest], partials), do: options(rest, partials)
 
   defp standard_filters?(StandardFilter), do: true
 
@@ -54,7 +90,25 @@ defmodule Solid.RenderPlan do
   def compile([%Object{filters: []}]), do: nil
   def compile(entries), do: body(entries)
 
-  defp body(entries), do: Enum.map(entries, &entry/1)
+  # A single lookup is normally left in the parse tree. For a partial,
+  # preparing it also lets the caller skip building a merged scope.
+  def partial(%{plan: nil, parsed_template: entries} = template),
+    do: partial(%{template | plan: body(entries)})
+
+  def partial(template) do
+    if read_only?(template.plan), do: {:inline, template}, else: template
+  end
+
+  defp read_only?([]), do: true
+  defp read_only?([text | rest]) when is_binary(text), do: read_only?(rest)
+  defp read_only?([{op, _} | rest]) when op in [:out, :echo], do: read_only?(rest)
+
+  defp read_only?([{:branch, _, yes, no} | rest]),
+    do: read_only?(yes) and read_only?(no) and read_only?(rest)
+
+  defp read_only?(_), do: false
+
+  defp body(entries), do: :lists.map(&entry/1, entries)
   defp entry(%Text{text: text}), do: text
   defp entry(%Object{} = object), do: expression(:out, object, object)
   defp entry(%EchoTag{object: object} = tag), do: expression(:echo, object, tag)
@@ -88,6 +142,23 @@ defmodule Solid.RenderPlan do
   defp entry(%IfTag{} = tag) do
     elsifs = Enum.map(tag.elsifs, fn {condition, entries} -> {condition, body(entries)} end)
     %{tag | body: body(tag.body), elsifs: elsifs, else_body: body(tag.else_body)}
+  end
+
+  defp entry(%IncludeTag{template: %Literal{value: name}, binding: nil} = tag)
+       when is_binary(name) do
+    case tag.arguments do
+      [] ->
+        {:include, name, nil, tag.loc}
+
+      [{key, arg}] ->
+        case argument(arg) do
+          :unsupported -> tag
+          expr -> {:include, name, {key, expr}, tag.loc}
+        end
+
+      _ ->
+        tag
+    end
   end
 
   defp entry(%ForTag{} = tag) do

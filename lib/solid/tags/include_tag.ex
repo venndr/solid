@@ -59,52 +59,99 @@ defmodule Solid.Tags.IncludeTag do
   end
 
   defimpl Solid.Renderable do
-    def render(tag, context, options) do
-      {:ok, name, context} = Argument.get(tag.template, context, [], options)
+    defdelegate render(tag, context, options), to: Solid.Tags.IncludeTag
+  end
 
-      if is_binary(name) do
-        {args, context} = Partial.bindings(tag.arguments, context, options)
-        {rows, context} = bindings(tag.binding, name, args, context, options)
+  @doc false
+  def render(tag, context, options) do
+    {:ok, name, context} = Argument.get(tag.template, context, [], options)
 
-        case Partial.load(name, tag.loc, context, options) do
-          {:ok, template, options} ->
-            Enum.map_reduce(rows, context, fn args, context ->
-              # Loop bindings and assigns take precedence over explicit arguments.
-              # Keep the caller's original input available via parent as well.
-              vars =
-                context.counter_vars
-                |> Map.merge(args)
-                |> Map.merge(context.vars)
-                |> Map.merge(context.iteration_vars)
-                |> Map.put("parent", context.counter_vars)
+    if is_binary(name) do
+      {args, context} = Partial.bindings(tag.arguments, context, options)
+      {rows, context} = bindings(tag.binding, name, args, context, options)
 
-              Partial.render(template, vars, context, options)
-            end)
+      render_partial(name, rows, tag.loc, context, options)
+    else
+      error = %Solid.ArgumentError{
+        message: "Argument error in tag 'include' - Illegal template name",
+        loc: tag.loc
+      }
 
-          {:error, output, context} ->
-            {output, context}
-        end
-      else
-        error = %Solid.ArgumentError{
-          message: "Argument error in tag 'include' - Illegal template name",
-          loc: tag.loc
-        }
-
-        {Exception.message(error), Context.put_errors(context, error)}
-      end
+      {Exception.message(error), Context.put_errors(context, error)}
     end
+  end
 
-    defp bindings(nil, _name, args, context, _options), do: {[args], context}
+  @doc false
+  def render_partial(name, rows, loc, context, options) do
+    case Partial.load(name, loc, context, options) do
+      {:ok, template, context, options} ->
+        render_rows(rows, template, context, options)
 
-    defp bindings({kind, source, key}, name, args, context, options) do
-      {:ok, value, context} = Argument.get(source, context, [], options)
-      key = key || Path.basename(name)
+      {:error, output, context} ->
+        {output, context}
+    end
+  end
 
-      if kind == "for" and is_list(value) do
-        {Stream.map(value, &Map.put(args, key, &1)), context}
+  defp render_rows(args, text, context, _) when is_map(args) and is_binary(text) and text != "",
+    do: {[[text]], context}
+
+  defp render_rows(args, template, context, options) when is_map(args) do
+    {row, context} = row(args, template, context, options)
+    {[row], context}
+  end
+
+  # Merge invariant values once for a read-only list partial. Pass the item
+  # separately unless an assign, an enclosing loop or parent shadows it.
+  defp render_rows({items, key, args}, {:inline, template}, context, options) do
+    vars = include_vars(args, context)
+
+    {binding, vars} =
+      if key == "parent" or is_map_key(context.vars, key) or
+           is_map_key(context.iteration_vars, key) do
+        {nil, vars}
       else
-        {[Map.put(args, key, value)], context}
+        {key, Map.delete(vars, key)}
       end
+
+    inner = %Context{counter_vars: vars}
+    {rows, inner} = Solid.Renderer.render_rows(items, binding, template.plan, inner, options)
+    {rows, Context.put_errors(context, inner.errors)}
+  end
+
+  defp render_rows({items, key, args}, template, context, options) do
+    Enum.map_reduce(items, context, fn item, context ->
+      row(Map.put(args, key, item), template, context, options)
+    end)
+  end
+
+  defp row(args, {:inline, template}, context, options),
+    do: Solid.Renderer.render_include(template.plan, args, context, options)
+
+  defp row(_args, text, context, options) when is_binary(text),
+    do: Partial.render(text, nil, context, options)
+
+  defp row(args, template, context, options) do
+    Partial.render(template, include_vars(args, context), context, options)
+  end
+
+  defp include_vars(args, context) do
+    context.counter_vars
+    |> Map.merge(args)
+    |> Map.merge(context.vars)
+    |> Map.merge(context.iteration_vars)
+    |> Map.put("parent", context.counter_vars)
+  end
+
+  defp bindings(nil, _name, args, context, _options), do: {args, context}
+
+  defp bindings({kind, source, key}, name, args, context, options) do
+    {:ok, value, context} = Argument.get(source, context, [], options)
+    key = key || Path.basename(name)
+
+    if kind == "for" and is_list(value) do
+      {{value, key, args}, context}
+    else
+      {Map.put(args, key, value), context}
     end
   end
 end
