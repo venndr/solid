@@ -1,5 +1,5 @@
 defmodule Solid.Tags.RenderTag do
-  alias Solid.{Argument, Context, Parser}
+  alias Solid.{Argument, Context, Parser, Partial}
   alias Solid.Parser.Loc
 
   @type t :: %__MODULE__{
@@ -85,68 +85,28 @@ defmodule Solid.Tags.RenderTag do
 
   defimpl Solid.Renderable do
     def render(tag, context, options) do
-      cache_module = Keyword.get(options, :cache_module, Solid.Caching.NoCache)
-
-      {file_system, instance} = options[:file_system] || {Solid.BlankFileSystem, nil}
-
-      options = Keyword.put(options, :tags, context.tags)
-
-      case file_system.read_template_file(tag.template, instance) do
-        {:ok, template_str} ->
-          do_render(tag, template_str, cache_module, context, options)
-
-        {:error, exception} ->
-          # Enhance exception with the tag location
-          exception = %{exception | loc: tag.loc}
-
-          {"This liquid context does not allow includes.",
-           Solid.Context.put_errors(context, [exception])}
-      end
-    end
-
-    defp fetch_template(source, Solid.Caching.NoCache, options), do: Solid.parse(source, options)
-
-    defp fetch_template(source, cache_module, options) do
-      key = cache_key(source)
-
-      case cache_module.get(key) do
-        {:ok, _} = cached -> cached
-        {:error, :not_found} -> parse_and_cache_partial(source, options, key, cache_module)
-      end
-    end
-
-    defp do_render(tag, source, cache_module, context, options) do
-      case fetch_template(source, cache_module, options) do
-        {:ok, template} ->
+      case Partial.load(tag.template, tag.loc, context, options) do
+        {:ok, template, options} ->
           {inner_contexts, context} = build_contexts(tag.arguments, context, options)
 
-          Enum.map_reduce(inner_contexts, context, fn inner_context, context ->
-            case Solid.render(template, inner_context, options) do
-              {:ok, text, []} ->
-                {text, context}
-
-              {:ok, text, errors} ->
-                {text, Solid.Context.put_errors(context, Enum.reverse(errors))}
-
-              {:error, errors, text} ->
-                {text, Solid.Context.put_errors(context, Enum.reverse(errors))}
-            end
+          Enum.map_reduce(inner_contexts, context, fn inner, context ->
+            Partial.render(template, inner, context, options)
           end)
 
-        {:error, exception} ->
-          {[], Solid.Context.put_errors(context, [exception])}
+        {:error, output, context} ->
+          {output, context}
       end
     end
 
-    defp build_contexts({:with, {source, destination}}, outter_context, options) do
-      {:ok, value, outter_context} = Argument.get(source, outter_context, [], options)
+    defp build_contexts({:with, {source, destination}}, outer_context, options) do
+      {:ok, value, outer_context} = Argument.get(source, outer_context, [], options)
       inner_context = %Context{vars: %{destination => value}}
 
-      {[inner_context], outter_context}
+      {[inner_context], outer_context}
     end
 
-    defp build_contexts({:for, {source, destination}}, outter_context, options) do
-      {:ok, value, outter_context} = Argument.get(source, outter_context, [], options)
+    defp build_contexts({:for, {source, destination}}, outer_context, options) do
+      {:ok, value, outer_context} = Argument.get(source, outer_context, [], options)
 
       if is_list(value) do
         length = Enum.count(value)
@@ -159,22 +119,16 @@ defmodule Solid.Tags.RenderTag do
             %Context{vars: %{destination => v}, iteration_vars: %{"forloop" => forloop}}
           end)
 
-        {inner_contexts, outter_context}
+        {inner_contexts, outer_context}
       else
         inner_context = %Context{vars: %{destination => value}}
-        {[inner_context], outter_context}
+        {[inner_context], outer_context}
       end
     end
 
-    defp build_contexts(args, outter_context, options) do
-      {vars, outter_context} =
-        Enum.reduce(args, {%{}, outter_context}, fn {k, v}, {args, outter_context} ->
-          {:ok, value, outter_context} = Argument.get(v, outter_context, [], options)
-          {Map.put(args, k, value), outter_context}
-        end)
-
-      inner_context = %Context{vars: vars}
-      {[inner_context], outter_context}
+    defp build_contexts(args, outer_context, options) do
+      {vars, outer_context} = Partial.bindings(args, outer_context, options)
+      {[%Context{vars: vars}], outer_context}
     end
 
     defp build_forloop_map(index, length) do
@@ -187,19 +141,6 @@ defmodule Solid.Tags.RenderTag do
         "last" => length == index + 1,
         "length" => length
       }
-    end
-
-    defp cache_key(template) do
-      :md5
-      |> :crypto.hash(template)
-      |> Base.encode16(case: :lower)
-    end
-
-    defp parse_and_cache_partial(template_str, options, cache_key, cache_module) do
-      with {:ok, template} <- Solid.parse(template_str, options) do
-        cache_module.put(cache_key, template)
-        {:ok, template}
-      end
     end
   end
 end

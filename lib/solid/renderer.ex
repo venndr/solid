@@ -2,7 +2,7 @@ defmodule Solid.Renderer do
   @moduledoc false
 
   alias Solid.{Argument, BinaryCondition, Context, Object, Renderable, StandardFilter, Text}
-  alias Solid.Tags.ForTag
+  alias Solid.Tags.{ForTag, IncludeTag, RenderTag}
 
   # Run prepared instructions and raw parse tree entries in the same pass.
   # Keep assigns outside the context until a tag or caller can observe them.
@@ -92,11 +92,20 @@ defmodule Solid.Renderer do
 
   defp do_render(tag, context, options) when is_struct(tag) do
     case Renderable.render(tag, context, options) do
-      {[], _} = rendered -> rendered
-      {[value], _} = rendered when is_binary(value) -> rendered
-      # ForTag returns rendered rows or the entries from its unrendered else block.
-      {[row | _], _} = rendered when is_struct(tag, ForTag) and is_list(row) -> rendered
-      {result, context} -> render(List.wrap(result), context, options)
+      {[], _} = rendered ->
+        rendered
+
+      {[value], _} = rendered when is_binary(value) ->
+        rendered
+
+      # Partials and loops return rendered rows. A loop's unrendered else
+      # entries still need to go through the renderer.
+      {[row | _], _} = rendered
+      when is_list(row) and tag.__struct__ in [ForTag, IncludeTag, RenderTag] ->
+        rendered
+
+      {result, context} ->
+        render(List.wrap(result), context, options)
     end
   end
 

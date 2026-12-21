@@ -128,9 +128,36 @@ If there are any missing variables/filters and `strict_variables: true` or `stri
 `Solid.render!/3` raises if `strict_variables: true` is passed and there are missing variables.
 `Solid.render!/3` raises if `strict_filters: true` is passed and there are missing filters.
 
+## Partials
+
+Use `render` for new templates. It renders a partial with the variables you
+pass to it. Solid also supports the deprecated `include` tag for templates
+that need access to the caller's data, assignments and loop variables.
+Both tags use the configured `Solid.FileSystem`.
+
+```liquid
+{% render 'card', product: items[0] %}
+{% include 'header' %}
+{% include snippet_name, label: 'New' with items[0] as product %}
+{% include 'card' for items as product %}
+```
+
+`include` accepts a quoted name or a variable. A `with` binding passes one
+value and a `for` binding renders once per list item. Without `as`, the
+binding uses the last component of the template name. If you implement
+a custom file system, validate dynamic names before reading a partial.
+
+Inside an include, loop variables take precedence over assignments, then
+explicit arguments, then the original input. Use `parent.key` to read the
+caller's input even when `key` is shadowed. Assignments made inside the
+partial stay local. To disable `include`, remove it from `Solid.Tag.default_tags/0`
+and pass the resulting map as the `:tags` option to `Solid.parse/2`.
+
 ## Caching
 
-In order to cache `render`-ed templates, you can write your own cache adapter. It should implement behaviour `Solid.Caching`. By default it uses `Solid.Caching.NoCache` trivial adapter.
+Both `render` and `include` read the current source on every invocation.
+To reuse parsed partials, supply a cache adapter implementing `Solid.Caching`.
+The default is `Solid.Caching.NoCache`.
 
 If you want to use for example [Cachex](https://github.com/whitfin/cachex) for that such implemention would look like:
 
@@ -158,7 +185,7 @@ end
 
 ```
 
-And then pass it as an option to render `cache_module: CachexCache`. Now while using `{% render 'etc' %}` this custom cache will be used
+Pass `cache_module: CachexCache` to `Solid.render/3` to use the adapter.
 
 ## Using structs in context
 

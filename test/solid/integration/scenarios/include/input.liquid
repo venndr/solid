@@ -1,0 +1,6 @@
+{% assign heading = 'Menu' %}
+{% include 'header' %}
+{% include snippet, product: items[0] %}
+{% include 'card' with items[1] as product %}
+{% include 'card' for items as product %}
+{% for product in items %}{% include 'card' %}{% endfor %}

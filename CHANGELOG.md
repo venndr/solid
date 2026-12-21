@@ -1,5 +1,10 @@
 # Unreleased
 
+## Features
+
+* Support the legacy `include` tag with dynamic partial names, named arguments,
+  `with` and `for` bindings, and access to the caller's variables
+
 ## Bug fixes
 
 * Only ASCII whitespace counts as `blank`, matching Ruby Liquid's `/\A\s*\z/` check.

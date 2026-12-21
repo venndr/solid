@@ -1,6 +1,6 @@
 defmodule Solid.FileSystem do
   @moduledoc """
-  A file system is a way to let your templates retrieve other templates for use with the include tag.
+  A file system retrieves partials for the `render` and `include` tags.
 
   You can implement a module that retrieve templates from the database, from the file system using a different path structure, you can provide them as hard-coded inline strings, or any manner that you see fit.
 
@@ -10,7 +10,7 @@ defmodule Solid.FileSystem do
 
   ```elixir
   file_system = Solid.LocalFileSystem.new(template_path)
-  text = Solid.render(template, file_system: {Solid.LocalFileSystem, file_system})
+  text = Solid.render!(template, %{}, file_system: {Solid.LocalFileSystem, file_system})
   ```
 
   This will render the template with a LocalFileSystem implementation rooted at 'template_path'.
@@ -24,7 +24,8 @@ defmodule Solid.FileSystem do
     @type t :: %__MODULE__{}
     defexception [:reason, :loc]
 
-    def message(reason), do: reason
+    @impl true
+    def message(%__MODULE__{reason: reason}), do: reason
   end
 end
 
