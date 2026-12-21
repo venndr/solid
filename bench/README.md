@@ -4,11 +4,17 @@
 mix run bench/run.exs
 ```
 
-Each fixture in `bench/fixtures/` becomes one Benchee job, measured twice: once
-for `Solid.parse/2` and once for `Solid.render/3` on the already-parsed
-template. See the comment at the top of `bench/run.exs` for the environment
+Each fixture in `bench/fixtures/` becomes one Benchee job for `Solid.parse/2`
+and one for `Solid.render/3` on the already-parsed entry template.
+The runner first checks that the current build can render every selected
+fixture without errors. See the comment at the top of `bench/run.exs` for the environment
 variables that narrow the run (`ONLY`) or adjust timings (`WARMUP`, `TIME`,
 `MEMORY`).
+
+`001` and `006` exercise both `include` and `render`. Their render times
+include reading the partial files from disk and parsing them with the
+default `Solid.Caching.NoCache` adapter. To run just these two fixtures, use
+`ONLY=001,006 mix run bench/run.exs`.
 
 ## Comparing render speed across revisions
 
@@ -34,6 +40,23 @@ is the median of the 21 ratios, so it can differ from the ratio of the two
 displayed times. Use `ONLY` to select fixtures. Leave `BASELINE` unset for
 the regular Benchee measurements of parsing, rendering and memory use.
 
+When the baseline cannot parse a fixture, the runner prints the current time
+and the baseline's parse error. This happens for `001` and `006` with versions
+that predate `include`.
+
+To compare the renderer on those two pages as well, the following commands
+add just the new tag, its registration and the shared partial helper to
+the original `62cc1cf` source. Report these results separately as a modified
+baseline. Run from the revision that introduced `include`.
+
+```sh
+baseline=$(mktemp -d)
+git archive 62cc1cf | tar -xf - -C "$baseline"
+git archive HEAD lib/solid/tag.ex lib/solid/partial.ex lib/solid/tags/include_tag.ex | tar -xf - -C "$baseline"
+(cd "$baseline" && mix deps.get && mix compile)
+ONLY=001,006 BASELINE="$baseline/_build/dev" mix run bench/run.exs
+```
+
 ## Fixtures
 
 `bench/fixtures/` is vendored verbatim from golden-liquid's
@@ -55,9 +78,10 @@ is a directory:
 The numbering skips `003` upstream, so the five directories here (`001`, `002`,
 `004`, `005`, `006`) are the complete set.
 
-`001` and `006` use the deprecated `{% include %}` tag, which Solid does not
-support; `bench/run.exs` reports and drops any fixture it cannot parse, so those
-two are skipped rather than measured.
+`mix test test/solid/benchmark_fixtures_test.exs` checks the complete output
+of each fixture against the upstream snapshots. For `001` and `002`, the test
+accounts for the live copyright year and the extra final newline in the
+snapshots.
 
 ### Updating
 

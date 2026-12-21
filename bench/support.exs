@@ -31,28 +31,43 @@ defmodule Bench.Compare do
 
     try do
       for {name, _, _, _} = fixture <- fixtures do
-        {old_output, old_n} = warmup(before, fixture)
-        {new_output, new_n} = warmup(current, fixture)
-        if old_output !== new_output, do: raise("different render results for #{name}")
+        {:ok, new_output, new_n} = warmup(current, fixture)
 
-        pairs =
-          for round <- 1..21 do
-            if rem(round, 2) == 1 do
-              {sample(before, fixture, old_n), sample(current, fixture, new_n)}
-            else
-              new = sample(current, fixture, new_n)
-              {sample(before, fixture, old_n), new}
-            end
-          end
+        case warmup(before, fixture) do
+          {:ok, ^new_output, old_n} ->
+            compare(name, fixture, before, current, old_n, new_n)
 
-        {old, new} = Enum.unzip(pairs)
-        ratios = Enum.map(pairs, fn {a, b} -> a / b end)
-        IO.puts("#{name}   #{median(old)} → #{median(new)} µs/render   #{median(ratios)}×")
+          {:ok, _, _} ->
+            raise("different render results for #{name}")
+
+          {:error, error} ->
+            # Some revisions predate include. Keep measuring the current
+            # renderer, without claiming a speedup for missing functionality.
+            samples = for _ <- 1..21, do: sample(current, fixture, new_n)
+            reason = error |> Exception.message() |> String.split("\n", parts: 2) |> hd()
+            IO.puts("#{name}   #{median(samples)} µs/render   (no baseline: #{reason})")
+        end
       end
     after
       :peer.stop(before)
       :peer.stop(current)
     end
+  end
+
+  defp compare(name, fixture, before, current, old_n, new_n) do
+    pairs =
+      for round <- 1..21 do
+        if rem(round, 2) == 1 do
+          {sample(before, fixture, old_n), sample(current, fixture, new_n)}
+        else
+          new = sample(current, fixture, new_n)
+          {sample(before, fixture, old_n), new}
+        end
+      end
+
+    {old, new} = Enum.unzip(pairs)
+    ratios = Enum.map(pairs, fn {a, b} -> a / b end)
+    IO.puts("#{name}   #{median(old)} → #{median(new)} µs/render   #{median(ratios)}×")
   end
 
   defp start(build) do
@@ -76,13 +91,14 @@ defmodule Bench.Compare do
   end
 
   defp warmup(peer, fixture) do
-    {output, _} = :peer.call(peer, __MODULE__, :batch, [fixture, 100])
-    time = sample(peer, fixture, 200)
-    {output, max(1, round(20_000 / time))}
+    with {:ok, output, _} <- :peer.call(peer, __MODULE__, :batch, [fixture, 100], :infinity) do
+      time = sample(peer, fixture, 200)
+      {:ok, output, max(1, round(20_000 / time))}
+    end
   end
 
   defp sample(peer, fixture, n) do
-    {_, time} = :peer.call(peer, __MODULE__, :batch, [fixture, n], :infinity)
+    {:ok, _, time} = :peer.call(peer, __MODULE__, :batch, [fixture, n], :infinity)
     time
   end
 
@@ -91,11 +107,12 @@ defmodule Bench.Compare do
 
   # Runs on a worker. Parsing, result verification and IPC are outside the timer.
   def batch({_, source, data, opts}, n) do
-    template = Solid.parse!(source, opts)
-    output = Solid.render(template, data, opts)
-    :erlang.garbage_collect()
-    {time, _} = :timer.tc(fn -> render(template, data, opts, n) end, :nanosecond)
-    {output, time / n / 1_000}
+    with {:ok, template} <- Solid.parse(source, opts) do
+      output = Solid.render(template, data, opts)
+      :erlang.garbage_collect()
+      {time, _} = :timer.tc(fn -> render(template, data, opts, n) end, :nanosecond)
+      {:ok, output, time / n / 1_000}
+    end
   end
 
   defp render(_, _, _, 0), do: :ok

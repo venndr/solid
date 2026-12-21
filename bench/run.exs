@@ -7,7 +7,7 @@
 #
 # Environment variables:
 #
-#   ONLY=004,005    only run the listed fixtures (default: every fixture Solid can parse)
+#   ONLY=004,005    only run the listed fixtures (default: all fixtures)
 #   WARMUP=1        warmup seconds per job (default: 1)
 #   TIME=3          measurement seconds per job (default: 3)
 #   MEMORY=1        memory measurement seconds per job, 0 to skip (default: 1)
@@ -43,23 +43,21 @@ fixtures =
     {name, source, data, opts}
   end)
 
-# A fixture Solid cannot parse (001 and 006 use the deprecated `{% include %}`
-# tag) has nothing to measure, so report it and drop it.
-{runnable, skipped} =
-  Enum.split_with(fixtures, fn {_name, source, _data, opts} ->
-    match?({:ok, _template}, Solid.parse(source, opts))
-  end)
+if fixtures == [], do: Mix.raise("no matching fixtures in #{root}")
 
-Enum.each(skipped, fn {name, source, _data, opts} ->
-  {:error, error} = Solid.parse(source, opts)
-  reason = error |> Exception.message() |> String.split("\n", parts: 2) |> hd()
-  IO.puts(:stderr, "skipping #{name}: #{reason}")
+# Fail before timing if the current build has lost support for a fixture or
+# one of its partials. Solid.render!/3 can otherwise hide non-strict errors.
+Enum.each(fixtures, fn {name, source, data, opts} ->
+  template = Solid.parse!(source, opts)
+
+  case Solid.render(template, data, opts) do
+    {:ok, _, []} -> :ok
+    result -> Mix.raise("failed to render #{name}: #{inspect(result)}")
+  end
 end)
 
-if runnable == [], do: Mix.raise("no runnable fixtures in #{root}")
-
 if baseline = System.get_env("BASELINE") do
-  Bench.Compare.run(runnable, baseline, Mix.Project.build_path())
+  Bench.Compare.run(fixtures, baseline, Mix.Project.build_path())
 else
   opts_for = fn suite ->
     [
@@ -72,12 +70,12 @@ else
   end
 
   parse_jobs =
-    Map.new(runnable, fn {name, source, _data, opts} ->
+    Map.new(fixtures, fn {name, source, _data, opts} ->
       {name, fn -> Solid.parse!(source, opts) end}
     end)
 
   render_jobs =
-    Map.new(runnable, fn {name, source, data, opts} ->
+    Map.new(fixtures, fn {name, source, data, opts} ->
       template = Solid.parse!(source, opts)
       {name, fn -> Solid.render!(template, data, opts) end}
     end)
