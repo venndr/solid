@@ -102,7 +102,7 @@ defmodule Solid.Tags.IncludeTag do
 
   # Merge invariant values once for a read-only list partial. Pass the item
   # separately unless an assign, an enclosing loop or parent shadows it.
-  defp render_rows({items, key, args}, {:inline, template}, context, options) do
+  defp render_rows({items, key, args}, {:inline, entries}, context, options) do
     vars = include_vars(args, context)
 
     {binding, vars} =
@@ -114,7 +114,7 @@ defmodule Solid.Tags.IncludeTag do
       end
 
     inner = %Context{counter_vars: vars}
-    {rows, inner} = Solid.Renderer.render_rows(items, binding, template.plan, inner, options)
+    {rows, inner} = Solid.Renderer.render_rows(items, binding, entries, inner, options)
     {rows, Context.put_errors(context, inner.errors)}
   end
 
@@ -124,8 +124,8 @@ defmodule Solid.Tags.IncludeTag do
     end)
   end
 
-  defp row(args, {:inline, template}, context, options),
-    do: Solid.Renderer.render_include(template.plan, args, context, options)
+  defp row(args, {:inline, entries}, context, options),
+    do: Solid.Renderer.render_include(entries, args, context, options)
 
   defp row(_args, text, context, options) when is_binary(text),
     do: Partial.render(text, nil, context, options)

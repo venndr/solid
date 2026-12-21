@@ -103,7 +103,7 @@ defmodule Solid.Context do
   """
   @spec run_cycle(t(), name :: Argument.t() | nil, values :: [Argument.t()]) ::
           {t(), Argument.t() | nil}
-  def run_cycle(%__MODULE__{cycle_state: cycle_state} = context, name, values) do
+  def run_cycle(context, name, values) do
     {name, context} =
       if name do
         # Liquid gem seems to evaluate when it's properly named
@@ -113,22 +113,26 @@ defmodule Solid.Context do
         {cycle_slug(values), context}
       end
 
-    case cycle_state[name] do
+    advance_cycle(context, name, cycle_to_map(values))
+  end
+
+  @doc false
+  def prepare_cycle(values), do: {cycle_slug(values), cycle_to_map(values)}
+
+  @doc false
+  def advance_cycle(%__MODULE__{cycle_state: cycle_state} = context, name, values) do
+    case Map.get(cycle_state, name) do
       {current_index, cycle_map} ->
         limit = map_size(cycle_map)
         next_index = if current_index + 1 < limit, do: current_index + 1, else: 0
 
-        cycle_map = cycle_to_map(values)
-        cycle_state = %{context.cycle_state | name => {next_index, cycle_map}}
+        cycle_state = %{context.cycle_state | name => {next_index, values}}
 
-        {%{context | cycle_state: cycle_state}, cycle_map[next_index]}
+        {%{context | cycle_state: cycle_state}, Map.get(values, next_index)}
 
       nil ->
-        cycle_map = cycle_to_map(values)
-        current_index = 0
-
-        {%{context | cycle_state: Map.put_new(cycle_state, name, {current_index, cycle_map})},
-         cycle_map[current_index]}
+        cycle_state = Map.put_new(cycle_state, name, {0, values})
+        {%{context | cycle_state: cycle_state}, Map.get(values, 0)}
     end
   end
 

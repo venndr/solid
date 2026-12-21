@@ -96,6 +96,23 @@ defmodule Solid.Tags.ForTag do
   defp drop_comma(tokens), do: tokens
 
   defimpl Solid.Renderable do
+    # Resolve fixed endpoints at parse time but never expand a range then.
+    def render(%{enumerable: {:range, name, first, last}} = tag, context, options) do
+      count = max(0, last - first + 1)
+      context = %{context | registers: Map.put(context.registers, name, count + 1)}
+
+      values =
+        cond do
+          count == 0 -> []
+          match?({:once, _}, tag.body) -> [first]
+          match?({:repeat, _}, tag.body) -> first..last
+          tag.reversed -> :lists.seq(last, first, -1)
+          true -> :lists.seq(first, last)
+        end
+
+      do_for(values, tag, name, context, options)
+    end
+
     def render(tag, context, options) do
       for_name = "#{tag.variable.identifier}-#{tag.enumerable}"
 
@@ -119,6 +136,12 @@ defmodule Solid.Tags.ForTag do
 
       {rows, context} =
         case tag.body do
+          {:once, row} ->
+            {[row], context}
+
+          {:repeat, row} ->
+            {List.duplicate(row, Enum.count(enumerable)), context}
+
           {:items, body} ->
             Solid.Renderer.render_items(enumerable, key, body, context, options)
 

@@ -107,16 +107,20 @@ defmodule Solid do
       plan = if tags == Solid.Tag.default_tags(), do: RenderPlan.compile(parse_tree)
       {:ok, %Template{parsed_template: parse_tree, plan: plan, tags: tags}}
     else
-      {:error, errors} ->
-        lines = String.splitter(text, "\n")
-
-        errors =
-          Enum.map(errors, fn {reason, meta} ->
-            %ParserError{text: Enum.at(lines, meta[:line] - 1), reason: reason, meta: meta}
-          end)
-
-        {:error, %TemplateError{errors: errors}}
+      {:error, errors} -> {:error, template_error(text, errors)}
     end
+  end
+
+  @doc false
+  def template_error(text, errors) do
+    lines = String.splitter(text, "\n")
+
+    errors =
+      Enum.map(errors, fn {reason, meta} ->
+        %ParserError{text: Enum.at(lines, meta[:line] - 1), reason: reason, meta: meta}
+      end)
+
+    %TemplateError{errors: errors}
   end
 
   @doc """

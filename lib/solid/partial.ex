@@ -18,7 +18,7 @@ defmodule Solid.Partial do
         {:ok, :erlang.map_get(source, memo), context, options}
 
       {:ok, source} ->
-        result = compile(source)
+        result = compile_for_render(source)
         context = remember(result, source, context)
         loaded(result, context, options)
 
@@ -57,24 +57,18 @@ defmodule Solid.Partial do
     {:error, "This liquid context does not allow includes.", Context.put_errors(context, error)}
   end
 
-  def compile("{" <> _ = source), do: parse(source)
-
-  def compile(source) do
-    if :binary.match(source, "{") == :nomatch, do: {:ok, source}, else: parse(source)
-  end
-
-  defp parse(source) do
-    with {:ok, template} <- Solid.parse(source), do: {:ok, RenderPlan.partial(template)}
+  defp compile_for_render(source) do
+    case Solid.Parser.parse_partial(source, &RenderPlan.output/1) do
+      {:ok, prefix, tree} -> {:ok, RenderPlan.partial(prefix, tree)}
+      {:error, errors} -> {:error, Solid.template_error(source, errors)}
+    end
   end
 
   # Strict mode and custom matchers can still use the original parse tree.
   # A different grammar or a custom cache must receive the original source.
   defp fetch(%Prepared{} = file, cache, options) do
     if cache == Solid.Caching.NoCache and default_grammar?(options) do
-      case file.result do
-        {:ok, {:inline, template}} -> {:ok, template}
-        result -> result
-      end
+      file.parsed
     else
       fetch(file.source, cache, options)
     end
@@ -127,16 +121,16 @@ defmodule Solid.Partial do
   def render("", _, context, _), do: {[], context}
   def render(text, _, context, _) when is_binary(text), do: {[text], context}
 
-  def render({:inline, template}, inner, context, options) do
-    {text, inner} = Renderer.render(template.plan, inner, options)
+  def render({:inline, entries}, inner, context, options) do
+    {text, inner} = Renderer.render(entries, inner, options)
     {text, Context.put_errors(context, inner.errors)}
   end
 
   # In a prepared render, the parent already checked the matcher and filter
   # options. Start an isolated scope and return only errors and parsed sources.
-  def render(template, inner, %{partials: partials} = context, options) when is_tuple(partials) do
+  def render({:plan, entries}, inner, %{partials: partials} = context, options) do
     inner = if is_struct(inner, Context), do: inner, else: %Context{counter_vars: inner}
-    {text, inner} = Renderer.render(template.plan, %{inner | partials: partials}, options)
+    {text, inner} = Renderer.render(entries, %{inner | partials: partials}, options)
     finish(text, inner, context)
   catch
     {exp, text, inner} when exp in [:break_exp, :continue_exp] ->

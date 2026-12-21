@@ -8,12 +8,19 @@ defmodule Solid.RenderPlan do
 
   alias Solid.Tags.{
     AssignTag,
+    BreakTag,
     CaptureTag,
     CaseTag,
+    CommentTag,
+    ContinueTag,
+    CounterTag,
+    CycleTag,
     EchoTag,
     ForTag,
     IfTag,
     IncludeTag,
+    InlineCommentTag,
+    RawTag,
     TablerowTag
   }
 
@@ -90,23 +97,75 @@ defmodule Solid.RenderPlan do
   def compile([%Object{filters: []}]), do: nil
   def compile(entries), do: body(entries)
 
-  # A single lookup is normally left in the parse tree. For a partial,
-  # preparing it also lets the caller skip building a merged scope.
-  def partial(%{plan: nil, parsed_template: entries} = template),
-    do: partial(%{template | plan: body(entries)})
+  # Prepared files retain their original tree for strict and custom renders.
+  def partial(%{plan: nil, parsed_template: tree}), do: partial([], tree)
+  def partial(%{plan: plan}), do: partial_plan(plan)
 
-  def partial(template) do
-    if read_only?(template.plan), do: {:inline, template}, else: template
+  def partial([], [%Text{text: text}]), do: text
+  def partial([text], []) when is_binary(text), do: text
+  def partial(prefix, []), do: {:inline, :lists.reverse(prefix)}
+  def partial(prefix, tree), do: partial_plan(:lists.reverse(prefix, body(tree)))
+
+  defp partial_plan(plan) do
+    if read_only?(plan), do: {:inline, plan}, else: {:plan, plan}
   end
 
   defp read_only?([]), do: true
   defp read_only?([text | rest]) when is_binary(text), do: read_only?(rest)
-  defp read_only?([{op, _} | rest]) when op in [:out, :echo], do: read_only?(rest)
+  defp read_only?([{op, _} | rest]) when op in [:out, :echo, :emit], do: read_only?(rest)
 
   defp read_only?([{:branch, _, yes, no} | rest]),
     do: read_only?(yes) and read_only?(no) and read_only?(rest)
 
+  defp read_only?([{:block, body} | rest]), do: read_only?(body) and read_only?(rest)
   defp read_only?(_), do: false
+
+  # Compile common token sequences without constructing intermediate
+  # objects, variable accesses and filters. Other shapes use Object.parse/1.
+  @doc false
+  def output([{:identifier, _, key}, {:dot, _}, {:identifier, _, field}, {:end, _}])
+      when key not in ["size", "first"], do: {:out, {:get, key, [field]}}
+
+  def output([token, {:end, _}]) do
+    case scalar(token) do
+      :unsupported -> :fallback
+      expr -> {:out, expr}
+    end
+  end
+
+  def output([token, {:pipe, _}, {:identifier, loc, name}, {:end, _}]) do
+    with {:ok, fun} <- Map.fetch(@filters, {name, 1}),
+         input when input != :unsupported <- scalar(token) do
+      {:out, {:call, fun, Solid.Parser.Loc.new(loc), input}}
+    else
+      _ -> :fallback
+    end
+  end
+
+  def output([token, {:pipe, _}, {:identifier, loc, name}, {:colon, _}, arg, {:end, _}]) do
+    with {:ok, fun} <- Map.fetch(@filters, {name, 2}),
+         input when input != :unsupported <- scalar(token),
+         arg when arg != :unsupported <- scalar(arg) do
+      {:out, {:call, fun, Solid.Parser.Loc.new(loc), input, arg}}
+    else
+      _ -> :fallback
+    end
+  end
+
+  def output(tokens) do
+    case Object.parse(tokens) do
+      {:ok, object, _} -> entry(object)
+      _ -> :fallback
+    end
+  end
+
+  defp scalar({:identifier, _, name}) when name not in ["first", "size"] do
+    if Variable.literal?(name), do: :unsupported, else: {:get, name, []}
+  end
+
+  defp scalar({:string, _, value, _}), do: value
+  defp scalar({type, _, value}) when type in [:integer, :float], do: value
+  defp scalar(_), do: :unsupported
 
   defp body(entries), do: :lists.map(&entry/1, entries)
   defp entry(%Text{text: text}), do: text
@@ -121,12 +180,58 @@ defmodule Solid.RenderPlan do
 
   defp entry(%CaptureTag{} = tag), do: %{tag | body: body(tag.body)}
 
+  defp entry(%CommentTag{}), do: {:emit, []}
+  defp entry(%InlineCommentTag{}), do: {:emit, []}
+  defp entry(%RawTag{text: text}), do: {:emit, [text]}
+
+  defp entry(%CounterTag{operation: op, argument: %Variable{original_name: key}})
+       when key not in ["first", "size"],
+       do: {:counter, op, key}
+
+  defp entry(%CycleTag{name: nil, values: values} = tag) do
+    if Enum.all?(values, &match?(%Literal{value: v} when is_binary(v), &1)) do
+      {name, cycle} = Solid.Context.prepare_cycle(values)
+      {:cycle, name, cycle}
+    else
+      tag
+    end
+  end
+
   defp entry(%CaseTag{} = tag) do
     cases = Enum.map(tag.cases, fn {args, entries} -> {args, body(entries)} end)
-    %{tag | cases: cases}
+
+    with subject when subject != :unsupported <- argument(tag.argument),
+         {choices, default} <- choices(cases, %{}) do
+      {:case, subject, choices, default}
+    else
+      _ -> %{tag | cases: cases}
+    end
   end
 
   defp entry(%TablerowTag{} = tag), do: %{tag | body: body(tag.body)}
+
+  # Only fold bare literals. Filters and compound conditions must still
+  # be evaluated at render time, including their errors.
+  defp entry(
+         %IfTag{
+           condition: %Solid.UnaryCondition{
+             argument: %Literal{value: value},
+             child_condition: nil,
+             argument_filters: []
+           }
+         } = tag
+       ) do
+    case {Solid.UnaryCondition.eval(value) == (tag.tag_name == :if), tag.elsifs} do
+      {true, _} ->
+        block(tag.body)
+
+      {false, []} ->
+        block(tag.else_body)
+
+      {false, [{condition, entries} | rest]} ->
+        entry(%{tag | tag_name: :if, condition: condition, body: entries, elsifs: rest})
+    end
+  end
 
   defp entry(%IfTag{elsifs: []} = tag) do
     yes = body(tag.body)
@@ -163,16 +268,62 @@ defmodule Solid.RenderPlan do
 
   defp entry(%ForTag{} = tag) do
     entries = body(tag.body)
-    body = if simple_loop?(entries), do: {:items, entries}, else: entries
-    %{tag | body: body, else_body: body(tag.else_body)}
+    prepared = %{tag | body: loop_body(entries), else_body: body(tag.else_body)}
+
+    case tag.enumerable do
+      %Solid.Range{start: %Literal{value: first}, finish: %Literal{value: last}}
+      when is_integer(first) and is_integer(last) and is_binary(tag.variable.identifier) and
+             map_size(tag.parameters) == 0 ->
+        name = "#{tag.variable.identifier}-#{tag.enumerable}"
+        %{prepared | enumerable: {:range, name, first, last}}
+
+      _ ->
+        prepared
+    end
   end
 
   defp entry(tag), do: tag
+
+  # Unique string cases can be selected in one map lookup. A duplicate
+  # must render every matching body, and numeric comparisons use loose
+  # equality, so leave those and dynamic alternatives to the tag.
+  defp choices([], choices), do: {choices, []}
+  defp choices([{:else, body}], choices), do: {choices, body}
+  defp choices([{[], _} | rest], choices), do: choices(rest, choices)
+
+  defp choices([{[%Literal{value: key} | tail], body} | rest], choices)
+       when is_binary(key) and not is_map_key(choices, key) do
+    choices([{tail, body} | rest], Map.put(choices, key, body))
+  end
+
+  defp choices(_, _), do: :unsupported
+
+  # A literal-only loop has the same output on every iteration. An
+  # unconditional exit contributes an empty list and ends the current row.
+  defp loop_body(entries) do
+    case static_row(entries, []) do
+      :dynamic -> if simple_loop?(entries), do: {:items, entries}, else: entries
+      static -> static
+    end
+  end
+
+  defp static_row([], acc), do: {:repeat, :lists.reverse(acc)}
+  defp static_row([text | rest], acc) when is_binary(text), do: static_row(rest, [text | acc])
+  defp static_row([{:emit, out} | rest], acc), do: static_row(rest, [out | acc])
+  defp static_row([%BreakTag{} | _], acc), do: {:once, :lists.reverse([[] | acc])}
+  defp static_row([%ContinueTag{} | _], acc), do: {:repeat, :lists.reverse([[] | acc])}
+  defp static_row(_, _), do: :dynamic
+
+  defp block([]), do: {:emit, []}
+  defp block([%Text{text: text}]), do: {:emit, [text]}
+  defp block(entries), do: {:block, body(entries)}
 
   # A fully prepared body with no reference to forloop can run without
   # constructing a metadata map for each row. Unknown entries need the full
   # iteration scope, including the loop variable and forloop metadata.
   defp simple_loop?(list) when is_list(list), do: Enum.all?(list, &simple_loop?/1)
+  defp simple_loop?({:emit, _}), do: true
+  defp simple_loop?({:block, entries}), do: simple_loop?(entries)
   defp simple_loop?({:get, key, _}), do: key != "forloop"
   defp simple_loop?({:index, key, index}), do: key != "forloop" and simple_loop?(index)
 

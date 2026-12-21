@@ -240,6 +240,29 @@ defmodule Solid.Tags.IncludeTagTest do
              Solid.render(template, %{}, file_system: {Files, files}, cache_module: Cache)
   end
 
+  test "output-only prefixes keep names, whitespace, filter locations and later parse errors" do
+    page = Solid.parse!("{% include 'item' %}{% render 'item', x: x %}")
+    data = %{"x" => %{"a" => "A"}, "nil" => "shadow", "true" => %{"a" => "field"}}
+
+    for source <- [
+          "before {{- x.a -}} {{ true.a }}{{ nil }}{{ false }}",
+          "{{ x.a }}\n{{ 5 | divided_by: 0 }} then {% echo x.a %}",
+          "{{ 's' | upcase }}{{ x.a | append: '!' }}{{ empty | default: 'ok' }}",
+          "{{ x.a }}\n{% assign b = 'test' %}{{ b }}",
+          "{{ x.a }}\n{% invalid %}\n{{- broken | -}}",
+          "{{ x.a }} after {{ unclosed"
+        ] do
+      files = %{"item" => source}
+
+      reference =
+        Solid.render(page, data, file_system: {Files, files}, cache_module: Solid.Caching.NoCache)
+
+      for templates <- [files, Solid.FileSystem.prepare(files)] do
+        assert Solid.render(page, data, file_system: {Files, templates}) === reference
+      end
+    end
+  end
+
   test "prepared files still honor the caller's tags and conditional filter setting" do
     files =
       Solid.FileSystem.prepare(%{

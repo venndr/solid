@@ -18,11 +18,11 @@ defmodule Solid.FileSystem do
 
   defmodule Prepared do
     @moduledoc false
-    @enforce_keys [:source, :result]
-    defstruct [:source, :result]
+    @enforce_keys [:source, :parsed, :result]
+    defstruct [:source, :parsed, :result]
   end
 
-  @opaque prepared :: %Prepared{source: binary(), result: term()}
+  @opaque prepared :: %Prepared{source: binary(), parsed: term(), result: term()}
 
   @callback read_template_file(binary(), options :: any()) ::
               {:ok, String.t() | prepared()} | {:error, Exception.t()}
@@ -37,7 +37,9 @@ defmodule Solid.FileSystem do
   @spec prepare(%{binary() => binary()}) :: %{binary() => prepared()}
   def prepare(templates) do
     Map.new(templates, fn {name, source} ->
-      {name, %Prepared{source: source, result: Solid.Partial.compile(source)}}
+      parsed = Solid.parse(source)
+      result = with {:ok, template} <- parsed, do: {:ok, Solid.RenderPlan.partial(template)}
+      {name, %Prepared{source: source, parsed: parsed, result: result}}
     end)
   end
 

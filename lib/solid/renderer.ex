@@ -2,7 +2,7 @@ defmodule Solid.Renderer do
   @moduledoc false
 
   alias Solid.{Argument, BinaryCondition, Context, Object, Renderable, StandardFilter, Text}
-  alias Solid.Tags.{ForTag, IncludeTag, RenderTag}
+  alias Solid.Tags.{BreakTag, ContinueTag, ForTag, IncludeTag, RenderTag}
 
   # Run prepared instructions and raw parse tree entries in the same pass.
   # Keep assigns outside the context until a tag or caller can observe them.
@@ -74,6 +74,29 @@ defmodule Solid.Renderer do
     run(rest, vars, context, binding, opts, [text | acc])
   end
 
+  defp run([{:emit, output} | rest], vars, context, binding, opts, acc),
+    do: run(rest, vars, context, binding, opts, [output | acc])
+
+  defp run([{:cycle, name, cycle} | rest], vars, context, binding, opts, acc) do
+    {context, literal} = Context.advance_cycle(context, name, cycle)
+    output = if literal, do: [literal.value], else: []
+    run(rest, vars, context, binding, opts, [output | acc])
+  end
+
+  defp run([{:counter, op, key} | rest], vars, context, binding, opts, acc) do
+    value = read(context.counter_vars, key) || 0
+    {out, next} = if op == :increment, do: {value, value + 1}, else: {value - 1, value - 1}
+    context = %{context | counter_vars: Map.put(context.counter_vars, key, next)}
+    text = if is_integer(out), do: Integer.to_string(out), else: to_string(out)
+    run(rest, vars, context, binding, opts, [[text] | acc])
+  end
+
+  defp run([%BreakTag{} | _], vars, context, _, _, acc),
+    do: throw({:break_exp, :lists.reverse([[] | acc]), put_vars(context, vars)})
+
+  defp run([%ContinueTag{} | _], vars, context, _, _, acc),
+    do: throw({:continue_exp, :lists.reverse([[] | acc]), put_vars(context, vars)})
+
   defp run([{operation, expr} | rest], vars, context, binding, opts, acc)
        when operation in [:out, :echo] or elem(operation, 0) == :set do
     try do
@@ -106,6 +129,13 @@ defmodule Solid.Renderer do
               IncludeTag.render_partial(name, args, loc, put_vars(context, vars), opts)
 
             {List.wrap(result), vars, context}
+
+          {:case, subject, choices, default} ->
+            body = Map.get(choices, value(subject, vars, context, binding), default)
+            run(body, vars, context, binding, opts, [])
+
+          {:block, body} ->
+            run(body, vars, context, binding, opts, [])
 
           {:branch, test, yes, no} ->
             {body, context} = branch(test, yes, no, vars, context, binding)
@@ -169,13 +199,15 @@ defmodule Solid.Renderer do
   end
 
   defp branch({:compare, left, op, right, loc}, yes, no, vars, context, binding) do
-    case BinaryCondition.eval(
-           {value(left, vars, context, binding), op, value(right, vars, context, binding)}
+    case BinaryCondition.eval_op(
+           value(left, vars, context, binding),
+           op,
+           value(right, vars, context, binding)
          ) do
-      {:ok, true} ->
+      true ->
         {yes, context}
 
-      {:ok, false} ->
+      false ->
         {no, context}
 
       {:error, reason} ->

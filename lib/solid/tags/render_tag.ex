@@ -87,48 +87,44 @@ defmodule Solid.Tags.RenderTag do
     def render(tag, context, options) do
       case Partial.load(tag.template, tag.loc, context, options) do
         {:ok, template, context, options} ->
-          {inner_contexts, context} = build_contexts(tag.arguments, context, options)
-
-          Enum.map_reduce(inner_contexts, context, fn inner, context ->
-            Partial.render(template, inner, context, options)
-          end)
+          render_bindings(tag.arguments, template, context, options)
 
         {:error, output, context} ->
           {output, context}
       end
     end
 
-    defp build_contexts({:with, {source, destination}}, outer_context, options) do
-      {:ok, value, outer_context} = Argument.get(source, outer_context, [], options)
-      inner_context = %Context{vars: %{destination => value}}
+    defp render_bindings({kind, {source, destination}}, template, context, options) do
+      {:ok, value, context} = Argument.get(source, context, [], options)
 
-      {[inner_context], outer_context}
-    end
+      if kind == :for and is_list(value) do
+        count = length(value)
 
-    defp build_contexts({:for, {source, destination}}, outer_context, options) do
-      {:ok, value, outer_context} = Argument.get(source, outer_context, [], options)
+        {rows, {context, _}} =
+          Enum.map_reduce(value, {context, 0}, fn item, {context, index} ->
+            inner = %Context{
+              vars: %{destination => item},
+              iteration_vars: %{"forloop" => build_forloop_map(index, count)}
+            }
 
-      if is_list(value) do
-        length = Enum.count(value)
-
-        inner_contexts =
-          value
-          |> Enum.with_index(0)
-          |> Enum.map(fn {v, index} ->
-            forloop = build_forloop_map(index, length)
-            %Context{vars: %{destination => v}, iteration_vars: %{"forloop" => forloop}}
+            {row, context} = Partial.render(template, inner, context, options)
+            {row, {context, index + 1}}
           end)
 
-        {inner_contexts, outer_context}
+        {rows, context}
       else
-        inner_context = %Context{vars: %{destination => value}}
-        {[inner_context], outer_context}
+        render_one(%{destination => value}, template, context, options)
       end
     end
 
-    defp build_contexts(args, outer_context, options) do
-      {vars, outer_context} = Partial.bindings(args, outer_context, options)
-      {[%Context{vars: vars}], outer_context}
+    defp render_bindings(args, template, context, options) do
+      {vars, context} = Partial.bindings(args, context, options)
+      render_one(vars, template, context, options)
+    end
+
+    defp render_one(vars, template, context, options) do
+      {row, context} = Partial.render(template, %Context{vars: vars}, context, options)
+      {[row], context}
     end
 
     defp build_forloop_map(index, length) do

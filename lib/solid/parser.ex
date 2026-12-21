@@ -18,21 +18,48 @@ defmodule Solid.Parser do
   """
   @spec parse(binary, keyword) :: {:ok, parse_tree} | {:error, errors}
   def parse(text, opts \\ []) do
-    tags = Keyword.get(opts, :tags)
+    parse(context(text, opts), [], [])
+  end
 
-    parse(
-      %ParserContext{
-        rest: text,
-        line: 1,
-        column: 1,
-        mode: :normal,
-        tags: tags,
-        opts: opts,
-        patterns: :persistent_term.get({__MODULE__, :patterns})
-      },
-      [],
-      []
-    )
+  defp context(text, opts) do
+    %ParserContext{
+      rest: text,
+      line: 1,
+      column: 1,
+      mode: :normal,
+      tags: Keyword.get(opts, :tags),
+      opts: opts,
+      patterns: :persistent_term.get({__MODULE__, :patterns})
+    }
+  end
+
+  # While rendering a partial, text and simple objects can go straight
+  # into the plan. Resume the regular parser at the first other entry,
+  # preserving the source position and avoiding another pass over the prefix.
+  @doc false
+  def parse_partial(text, output), do: parse_partial(context(text, []), output, [])
+
+  defp parse_partial(%{rest: ""}, _, acc), do: {:ok, acc, []}
+  defp parse_partial(%{rest: "{%" <> _} = context, _, acc), do: parse_rest(context, acc)
+
+  defp parse_partial(%{rest: "{{" <> _} = context, output, acc) do
+    with {:ok, tokens, next} <- Lexer.tokenize_object(context),
+         {:out, _} = entry <- output.(tokens) do
+      parse_partial(next, output, [entry | acc])
+    else
+      _ -> parse_rest(context, acc)
+    end
+  end
+
+  defp parse_partial(context, output, acc) do
+    case text(context, true) do
+      {:text, "", context} -> parse_partial(context, output, acc)
+      {:text, text, context} -> parse_partial(context, output, [text | acc])
+    end
+  end
+
+  defp parse_rest(context, acc) do
+    with {:ok, tree} <- parse(context, [], []), do: {:ok, acc, tree}
   end
 
   defp parse(%ParserContext{rest: ""}, acc, errors) do
