@@ -92,12 +92,6 @@ defmodule Solid.Expression do
   def eval_op(v1, :contains, v2), do: Solid.BinaryCondition.eval_op(v1, :contains, v2)
   def eval_op(a, :<>, b), do: Solid.BinaryCondition.eval_op(a, :<>, b)
 
-  def eval_op(a, op, b)
-      when op in [:<, :<=, :>, :>=] and
-             ((is_binary(a) and (is_number(b) or is_struct(b, Decimal))) or
-                (is_binary(b) and (is_number(a) or is_struct(a, Decimal)))),
-      do: false
-
   def eval_op(v1, op, nil) when op in [:<=, :<] and is_number(v1), do: false
   def eval_op(nil, op, v2) when op in [:>=, :>] and is_number(v2), do: false
   def eval_op(v1, :==, :empty) when is_list(v1) or is_binary(v1), do: v1 in [[], ""]

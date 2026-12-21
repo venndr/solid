@@ -132,7 +132,8 @@ defmodule Solid.Tags.ForTag do
 
   defimpl Solid.Renderable do
     def render(%{enumerable: {:range, name, first, last}} = tag, context, options) do
-      render_values(first..last//1, tag, name, context, options)
+      range = Solid.Range.values(first, last, context.render_mode)
+      render_values(range, tag, name, context, options)
     end
 
     def render(%{enumerable: {:variable, name, lookup}} = tag, context, options) do
@@ -142,12 +143,23 @@ defmodule Solid.Tags.ForTag do
 
     def render(tag, context, options) do
       name = "#{tag.variable.identifier}-#{tag.enumerable}"
-      {:ok, value, context} = Argument.get(tag.enumerable, context, [], options)
+
+      {:ok, value, context} =
+        case tag.enumerable do
+          %Solid.Range{} = range ->
+            Solid.Range.resolve(range, context, options, context.render_mode)
+
+          argument ->
+            Argument.get(argument, context, [], options)
+        end
+
       render_values(value, tag, name, context, options)
     end
 
     defp render_values(value, tag, name, context, options) do
-      case apply_parameters(enumerable(value), tag, name, context, options) do
+      values = enumerable(value, context.render_mode)
+
+      case apply_parameters(values, tag, name, context, options) do
         {:ok, values, context} ->
           do_for(values, tag, name, context, options)
 
@@ -259,7 +271,9 @@ defmodule Solid.Tags.ForTag do
       }
     end
 
-    defp enumerable(value) do
+    defp enumerable(%Range{} = range, :mg), do: range
+
+    defp enumerable(value, _mode) do
       case value do
         enumerable
         when is_list(enumerable) or (is_map(enumerable) and not is_struct(enumerable)) ->

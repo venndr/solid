@@ -167,7 +167,8 @@ defmodule Solid.Tag.For do
   defp enumerable([range: [first: first, last: last]], context, options) do
     {:ok, first, context} = integer_or_field(first, context, options)
     {:ok, last, context} = integer_or_field(last, context, options)
-    {:ok, first..last, context}
+    step = if first > last, do: -1, else: 1
+    {:ok, first..last//step, context}
   end
 
   defp enumerable(field, context, options) do

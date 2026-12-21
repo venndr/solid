@@ -1,3 +1,14 @@
+# v0.21.2-mg
+
+## MG compatibility
+
+* Restore v0.19 ordering between text and numbers. Every string sorts above
+  every number, including when the string looks numeric.
+* Count down over descending integer ranges in `for` loops. Nested loops
+  continue to expose `forloop.parentloop`.
+* Keep upstream comparison diagnostics and range behavior in
+  `Solid.render_with_errors/3`.
+
 # v0.21.1-mg
 
 ## MG compatibility

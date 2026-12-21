@@ -11,7 +11,6 @@ defmodule Solid.Argument do
   }
 
   alias Solid.Parser.Loc
-  import Solid.NumberHelper, only: [to_integer: 1]
 
   @type t :: Variable.t() | Literal.t() | Solid.Range.t()
 
@@ -368,24 +367,8 @@ defmodule Solid.Argument do
     Context.get_in(context, variable, scopes, options)
   end
 
-  defp do_get(%Solid.Range{} = range, context, options) do
-    {:ok, start, context} = get(range.start, context, [], options)
-    {:ok, finish, context} = get(range.finish, context, [], options)
-
-    start =
-      case to_integer(start) do
-        {:ok, integer} -> integer
-        _ -> 0
-      end
-
-    finish =
-      case to_integer(finish) do
-        {:ok, integer} -> integer
-        _ -> 0
-      end
-
-    {:ok, start..finish//1, context}
-  end
+  defp do_get(%Solid.Range{} = range, context, options),
+    do: Solid.Range.resolve(range, context, options, :liquid)
 
   defp apply_filters(input, filters, context, opts, purpose, literal \\ nil)
 

@@ -86,21 +86,78 @@ defmodule Solid.MGRenderingTest do
     assert IO.iodata_to_binary(diagnostics) =~ "Liquid error (line 1): private filter detail"
   end
 
-  test "failed comparisons are false in branches, compound conditions and unless" do
+  test "MG orders all text above numbers without coercing it or reporting errors" do
+    source =
+      for op <- ~w(> >= < <= == !=), into: "" do
+        "{% if text #{op} n %}text #{op} n;{% endif %}" <>
+          "{% if n #{op} text %}n #{op} text;{% endif %}"
+      end
+
+    for text <- ["5", "", "-123", "hello"], n <- [3, 5, 1000, -2.5, Decimal.new(5)] do
+      assert render(source, %{"text" => text, "n" => n}) ==
+               "text > n;text >= n;n < text;n <= text;text != n;n != text;"
+    end
+  end
+
+  test "MG ordering applies in branches, compound conditions and unless" do
     source = """
     {% if n > '3' %}a{% else %}b{% endif %}
     {% if '3' < n %}a{% elsif n < '3' %}b{% else %}c{% endif %}
     {% unless n >= '3' %}yes{% endunless %}
-    {% if n <= '3' or true %}yes{% endif %}
+    {% if n <= '3' and '5' >= 5 and '5' > 3 and 3 < '5' %}yes{% endif %}
     """
 
     for opts <- [[], [strict_filters: true, strict_variables: true]] do
-      assert render(source, %{"n" => 5}, opts) == "b\nc\nyes\nyes\n"
+      assert render(source, %{"n" => 5}, opts) == "b\nb\nyes\nyes\n"
     end
 
     page = Solid.parse!("{% if 5 > '3' %}a{% else %}b{% endif %}")
     assert {:ok, body, [%Solid.ArgumentError{}]} = Solid.render_with_errors(page, %{})
     assert IO.iodata_to_binary(body) =~ "Liquid error"
+  end
+
+  test "MG loops count down for literal and dynamic integer bounds" do
+    for range <- ["(5..1)", "(n..1)", "(n..last)", "items"] do
+      source = "{% for i in #{range} %}{{ i }}{% else %}empty{% endfor %}"
+      data = %{"n" => 5, "last" => 1, "items" => 5..1//-1}
+      assert render(source, data) == "54321"
+      assert {:ok, body, []} = Solid.render_with_errors(Solid.parse!(source), data)
+      assert IO.iodata_to_binary(body) == "empty"
+    end
+
+    source = "{% for i in (n..last) %}{{ i }}{% else %}empty{% endfor %}"
+    assert render(source, %{"n" => 2, "last" => 2}) == "2"
+    assert render(source, %{"n" => 2, "last" => -1}) == "210-1"
+    assert render(source, %{"n" => 5, "last" => 1}, parser: Solid.Parser.Legacy) == "54321"
+    assert render(source, %{"n" => 5}) == "empty"
+    assert render(source, %{"n" => 5, "last" => "1"}) == "empty"
+    assert render("{{ (5..1) | join: '-' }}", %{}) == ""
+  end
+
+  test "descending range slices stay lazy and respect offsets, reversal and loop metadata" do
+    source =
+      "{% for i in (5..1) reversed offset: 1 limit: 2 %}{{ i }}{% endfor %}|" <>
+        "{% for i in (5..1) offset: continue %}{{ i }}{% endfor %}|" <>
+        "{% for i in (5..1) offset: 5 %}{{ i }}{% else %}empty{% endfor %}"
+
+    assert render(source, %{}) == "34|21|empty"
+
+    source =
+      "{% for i in (1000000000000..1) %}{{ i }}:{{ forloop.length }}" <>
+        "{% break %}{% endfor %}"
+
+    assert render(source, %{}) == "1000000000000:1000000000000"
+
+    source = "{% for i in items reversed %}{{ i }}{% endfor %}"
+    assert render(source, %{"items" => 6..1//-2}) == "246"
+  end
+
+  test "descending inner loops expose the outer forloop and restore it afterwards" do
+    source =
+      "{% for i in (2..1) %}{% for j in (3..2) %}" <>
+        "{{ forloop.parentloop.index }}{{ j }}{% endfor %}:{{ forloop.index }};{% endfor %}"
+
+    assert render(source, %{}) == "1312:1;2322:2;"
   end
 
   test "missing bracket references name the key, while bound values including nil win" do

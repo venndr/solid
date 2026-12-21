@@ -270,9 +270,9 @@ defmodule Solid do
   output includes Unicode code points from a legacy `raw` block.
 
   A failed filter passes its input to the next filter. MG reports errors
-  separately from the rendered page. Invalid ordering comparisons between
-  numbers and strings evaluate to false. Use `render_with_errors/3` for
-  upstream filter semantics and inline diagnostics.
+  separately from the rendered page. Strings sort above numbers, and
+  `for` loops count down over descending integer ranges. Use
+  `render_with_errors/3` for upstream semantics and inline diagnostics.
 
   ## Options
 

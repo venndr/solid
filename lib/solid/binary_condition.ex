@@ -30,9 +30,8 @@ defmodule Solid.BinaryCondition do
   @doc false
   def eval_op(left, op, right, :liquid), do: eval_op(left, op, right)
 
-  # MG uses its original comparisons, except that invalid number/string
-  # comparisons are false in both directions. Keep Liquid's newer operators
-  # and its support for inputs that String.contains?/2 did not accept.
+  # MG uses Erlang term ordering, so even numeric-looking text sorts
+  # above every number. Liquid has its own comparison diagnostics.
   def eval_op(left, op, right, :mg),
     do: Solid.Expression.eval_op(operand(left), op, operand(right))
 

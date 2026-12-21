@@ -17,7 +17,7 @@ Pin the MG release in your project's `mix.exs`.
 
 ```elixir
 defp deps do
-  [{:solid, github: "venndr/solid", tag: "v0.21.1-mg"}]
+  [{:solid, github: "venndr/solid", tag: "v0.21.2-mg"}]
 end
 ```
 
@@ -30,7 +30,9 @@ end
 - Existing file systems can return source strings and raise on missing templates. Solid also accepts `{:ok, source}` and `{:error, exception}` callbacks.
 - With a custom filter module, Solid tries the function with the render options appended, then the ordinary arity. The function can read per-request options without storing them globally.
 
-MG rendering uses the v0.19 filter rules for text, collections, arithmetic and dates. For example, `{{ "x=" | split: "=" | size }}` returns `2`. A failed filter passes its input to the rest of the chain. With `strict_filters: true`, Solid also returns an error for an undefined filter. Comparing a number with a string using an ordering operator returns false. Neither failure prints a diagnostic on the page.
+MG rendering uses the v0.19 filter rules for text, collections, arithmetic and dates. For example, `{{ "x=" | split: "=" | size }}` returns `2`. A failed filter passes its input to the rest of the chain. With `strict_filters: true`, Solid also returns an error for an undefined filter. Diagnostics stay off the page.
+
+MG orders every string above every number, so `"5" > 1000` is true. Integer ranges in `for` loops include both endpoints and count down when the first is larger. For example, `{% for i in (5..1) %}{{ i }}{% endfor %}` renders `54321`.
 
 Use `Solid.render_with_errors/3` for upstream filter behavior, including Decimal arithmetic. Review any application-level dependency overrides when updating to Decimal 3.
 
