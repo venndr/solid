@@ -1,3 +1,17 @@
+# v0.21.1-mg
+
+## MG compatibility
+
+* Keep filter errors out of the rendered page. Pass the original input to the
+  next filter and return errors through the MG render tuple. Failed ordering
+  comparisons between numbers and strings evaluate to false.
+* Restore v0.19 results for string, date, arithmetic and collection filters.
+  Keep the newer rendering paths for inputs the older filters could not handle.
+* Restore literal fallback for unbound bracket keys and continue looking in
+  outer scopes when a loop item has no matcher.
+* Accept legacy `include` bindings such as `with product asitem`.
+* Keep upstream filter behavior and diagnostics in `Solid.render_with_errors/3`.
+
 # v0.21.0-mg
 
 ## Performance

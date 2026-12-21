@@ -51,8 +51,18 @@ defmodule Solid.Tags.AssignTag do
     def render(tag, context, options) do
       case Solid.Argument.fetch(tag.object.argument, context, tag.object.filters, options) do
         {:ok, new_value, context} ->
-          context = %{context | vars: Map.put(context.vars, to_string(tag.argument), new_value)}
-          {[], context}
+          name = to_string(tag.argument)
+          context = %{context | vars: Map.put(context.vars, name, new_value)}
+
+          # Preserve the typed map for further lookups while remembering
+          # its Liquid representation if the template outputs it directly.
+          if context.render_mode == :mg and is_map(new_value) and not is_struct(new_value) and
+               Solid.Argument.liquid_syntax?(tag.object.filters) do
+            {[],
+             %{context | registers: Map.put(context.registers, {Solid.Argument, name}, new_value)}}
+          else
+            {[], context}
+          end
 
         # The error is in the context already. The variable keeps the value it had
         {:error, _exception, context} ->

@@ -72,9 +72,25 @@ defmodule Solid.Matcher.Builtins do
   # even Map or List before protocol consolidation. A standalone Solid call
   # can still render ordinary data without installing global implementations.
   @doc false
+  def lookup(data, keys, opts, mode), do: lookup(data, keys, path_options(keys, mode, opts))
+
+  @doc false
   def lookup(data, keys, opts) do
     resolve(Solid.Matcher.impl_for(data) || default(data), data, keys, opts)
   end
+
+  # A host matcher may delegate the rest of a path directly to the
+  # protocol. Carry the mode through that call for virtual properties,
+  # without changing the options for ordinary lookups or filters.
+  defp path_options([key | _], :mg, opts) when key in ["first", "last"],
+    do: [{__MODULE__, :mg} | opts]
+
+  defp path_options([_ | keys], :mg, opts), do: path_options(keys, :mg, opts)
+  defp path_options(_, _, opts), do: opts
+
+  @doc false
+  def resolve(module, data, keys, opts, mode),
+    do: resolve(module, data, keys, path_options(keys, mode, opts))
 
   @doc false
   def resolve(Solid.Matcher, data, keys, opts), do: lookup(data, keys, opts)
@@ -162,7 +178,9 @@ defmodule Solid.Matcher.Default.Map do
         lookup(value, keys, opts)
 
       _ when key == "first" ->
-        lookup(first_pair(data), keys, opts)
+        if opts[Solid.Matcher.Builtins] == :mg,
+          do: {:error, :not_found},
+          else: lookup(first_pair(data), keys, opts)
 
       _ when key == "size" ->
         lookup(map_size(data), keys, opts)
@@ -188,8 +206,14 @@ defmodule Solid.Matcher.Default.BitString do
   def match(data, ["size" | keys], opts),
     do: lookup(Solid.StringHelper.grapheme_length(data), keys, opts)
 
-  def match(data, ["first" | keys], opts), do: lookup(String.first(data) || "", keys, opts)
-  def match(data, ["last" | keys], opts), do: lookup(String.last(data) || "", keys, opts)
+  def match(data, [key | keys], opts) when key in ["first", "last"] do
+    cond do
+      opts[Solid.Matcher.Builtins] == :mg -> {:error, :not_found}
+      key == "first" -> lookup(String.first(data) || "", keys, opts)
+      key == "last" -> lookup(String.last(data) || "", keys, opts)
+    end
+  end
+
   def match(_, _, _), do: {:error, :not_found}
 end
 

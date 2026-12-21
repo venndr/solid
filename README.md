@@ -17,7 +17,7 @@ Pin the MG release in your project's `mix.exs`.
 
 ```elixir
 defp deps do
-  [{:solid, github: "venndr/solid", tag: "v0.21.0-mg"}]
+  [{:solid, github: "venndr/solid", tag: "v0.21.1-mg"}]
 end
 ```
 
@@ -30,7 +30,9 @@ end
 - Existing file systems can return source strings and raise on missing templates. Solid also accepts `{:ok, source}` and `{:error, exception}` callbacks.
 - With a custom filter module, Solid tries the function with the render options appended, then the ordinary arity. The function can read per-request options without storing them globally.
 
-The engine uses Decimal for arithmetic. Review any application-level dependency overrides when updating to Decimal 3.
+MG rendering uses the v0.19 filter rules for text, collections, arithmetic and dates. For example, `{{ "x=" | split: "=" | size }}` returns `2`. A failed filter passes its input to the rest of the chain. With `strict_filters: true`, Solid also returns an error for an undefined filter. Comparing a number with a string using an ordering operator returns false. Neither failure prints a diagnostic on the page.
+
+Use `Solid.render_with_errors/3` for upstream filter behavior, including Decimal arithmetic. Review any application-level dependency overrides when updating to Decimal 3.
 
 ## Custom tags
 
@@ -154,9 +156,12 @@ end)
 
 The callback must return either `{:ok, value}` or `:error`.
 
-A custom filter that raises `ArgumentError` renders `Liquid error (line N): ` followed by the
-exception's message, and the error is collected. The message is not escaped, so it should not
-include untrusted input.
+When a custom filter raises `ArgumentError`, MG passes its input to the next filter.
+With `strict_filters: true`, it also reports a `Solid.UndefinedFilterError`.
+For example, if `broken` raises, `{{ "hello" | broken | upcase }}` still renders `HELLO`.
+
+`Solid.render_with_errors/3` includes the upstream diagnostic in its output. The
+exception message is unescaped, so avoid including untrusted input in that message.
 
 ## Strict rendering
 

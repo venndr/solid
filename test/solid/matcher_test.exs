@@ -77,18 +77,24 @@ defmodule Solid.MatcherTest do
                  original_name: "user.profile.full_name"
                }
              ] = errors
+
+      assert Exception.message(hd(errors)) ==
+               "1: Protocol Solid.Matcher not implemented for Solid.MatcherTest.BadUser (user.email)"
     end
 
-    test "render! raises when strict_variables is on", %{template: template, context: context} do
+    test "MG reports missing variables after checking all scopes", %{
+      template: template,
+      context: context
+    } do
       error =
         assert_raise Solid.RenderError, fn ->
           Solid.render!(template, context, strict_variables: true)
         end
 
-      assert [%Solid.MatcherNotImplementedError{} = first | _] = error.errors
-
-      assert Exception.message(first) ==
-               "1: Protocol Solid.Matcher not implemented for Solid.MatcherTest.BadUser (user.email)"
+      assert error.errors == [
+               %Solid.UndefinedVariableError{variable: ["user", "email"]},
+               %Solid.UndefinedVariableError{variable: ["user", "profile", "full_name"]}
+             ]
     end
   end
 end

@@ -69,17 +69,76 @@ defmodule Solid.Context do
     get_from_scopes(scopes, context, [id, key], :not_found, opts)
   end
 
+  def get_in(
+        %{render_mode: :mg} = context,
+        %Variable{identifier: id, accesses: [%AccessVariable{variable: index}]} = variable,
+        scopes,
+        opts
+      )
+      when is_binary(id) do
+    # The old list matcher raised for a non-integer key. Keep Liquid's
+    # index resolution, including both strict errors for an unbound index.
+    if index.identifier != "size" and builtin_list?(context, id, scopes) do
+      {:ok, key, context} = Argument.get(index, context, [], opts)
+      get_from_scopes(scopes, context, [id, key], :not_found, opts)
+    else
+      resolve_variable(context, variable, scopes, opts)
+    end
+  end
+
   def get_in(context, variable, scopes, opts) do
+    resolve_variable(context, variable, scopes, opts)
+  end
+
+  defp resolve_variable(context, variable, scopes, opts) do
     {keys, context} = resolve_accesses(variable.accesses, [], context, opts)
     # A leading bracket ({{ [foo] }}) starts directly on the scope map.
     keys = if variable.identifier, do: [variable.identifier | keys], else: keys
     get_from_scopes(scopes, context, keys, :not_found, opts)
   end
 
+  # Look only at ordinary bindings. Inspecting the parent must not invoke
+  # an application matcher twice or reinterpret a custom list protocol.
+  @doc false
+  def builtin_list?(%{matcher_module: Solid.Matcher} = context, id, scopes) do
+    value =
+      Enum.reduce_while(List.wrap(scopes), nil, fn scope, _ ->
+        case Map.fetch!(context, scope) do
+          %{^id => value} when not is_nil(value) -> {:halt, value}
+          _ -> {:cont, nil}
+        end
+      end)
+
+    is_list(value) and Solid.Matcher.Builtins.builtin?(value) and
+      Solid.Matcher.Builtins.builtin?(%{})
+  end
+
+  def builtin_list?(_, _, _), do: false
+
   defp resolve_accesses([], keys, context, _opts), do: {:lists.reverse(keys), context}
 
   defp resolve_accesses([%AccessLiteral{value: value} | rest], keys, context, opts) do
     resolve_accesses(rest, [value | keys], context, opts)
+  end
+
+  # In MG a bare, unbound subscript names a literal key. A variable that
+  # actually holds nil is bound and must not be replaced by its name.
+  defp resolve_accesses(
+         [%AccessVariable{variable: %Variable{identifier: name, accesses: []}} | rest],
+         keys,
+         %{render_mode: :mg} = context,
+         opts
+       )
+       when is_binary(name) do
+    scopes = Keyword.get(opts, :scopes, [:iteration_vars, :vars, :counter_vars])
+
+    key =
+      case get_from_scopes(scopes, context, [name], :not_found, opts) do
+        {:ok, value, _} -> value
+        {:error, _, _} -> name
+      end
+
+    resolve_accesses(rest, [key | keys], context, opts)
   end
 
   defp resolve_accesses([%AccessVariable{variable: access_variable} | rest], keys, context, opts) do
@@ -184,7 +243,14 @@ defmodule Solid.Context do
     # So a matcher is not asked about a name a plain-map scope lacks
     if guarded_scope?(context, scope) and missing_root?(data, variable),
       do: {:error, :not_found},
-      else: Solid.Matcher.Builtins.resolve(context.matcher_module, data, variable, opts)
+      else:
+        Solid.Matcher.Builtins.resolve(
+          context.matcher_module,
+          data,
+          variable,
+          opts,
+          context.render_mode
+        )
   end
 
   # `iteration_vars` and `vars` are built by Solid, always with string keys.
@@ -212,10 +278,17 @@ defmodule Solid.Context do
 
   defp get_from_scopes([scope | scopes], context, variable, found, opts) do
     case get_from_scope(context, scope, variable, opts) do
-      {:ok, nil} -> get_from_scopes(scopes, context, variable, :nil_found, opts)
-      {:ok, value} -> {:ok, value, context}
-      {:error, {:protocol_not_implemented, _} = reason} -> {:error, {reason, variable}, context}
-      _error -> get_from_scopes(scopes, context, variable, found, opts)
+      {:ok, nil} ->
+        get_from_scopes(scopes, context, variable, :nil_found, opts)
+
+      {:ok, value} ->
+        {:ok, value, context}
+
+      {:error, {:protocol_not_implemented, _} = reason} when context.render_mode != :mg ->
+        {:error, {reason, variable}, context}
+
+      _error ->
+        get_from_scopes(scopes, context, variable, found, opts)
     end
   end
 
@@ -264,7 +337,8 @@ defmodule Solid.Context do
              context.matcher_module,
              Map.fetch!(context, scope),
              key,
-             opts
+             opts,
+             context.render_mode
            ) do
         {:ok, nil} -> {:cont, {:ok, nil}}
         {:ok, _} = value -> {:halt, value}

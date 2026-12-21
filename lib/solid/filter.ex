@@ -12,7 +12,7 @@ defmodule Solid.Filter do
   Standard filters
   """
 
-  alias Solid.StringHelper
+  alias Solid.{DateFormat, StringHelper}
 
   import Kernel, except: [abs: 1, ceil: 1, round: 1, floor: 1, apply: 2]
 
@@ -151,8 +151,11 @@ defmodule Solid.Filter do
   """
   @spec date(DateTime.t() | NaiveDateTime.t() | integer() | String.t(), String.t()) :: String.t()
   def date(date, format) when is_map(date) and is_binary(format) do
+    if not DateFormat.calendar_format?(format) and DateFormat.width_too_large?(format),
+      do: raise(%Solid.ArgumentError{message: "internal"})
+
     try do
-      Calendar.strftime(date, format)
+      DateFormat.strftime(date, format)
     rescue
       KeyError -> ""
       ArgumentError -> ""
@@ -163,6 +166,15 @@ defmodule Solid.Filter do
     case DateTime.from_unix(date) do
       {:ok, datetime} -> date(datetime, format)
       _ -> ""
+    end
+  end
+
+  def date(date, format) when date in ["now", "today"] and is_binary(format) do
+    if DateFormat.calendar_format?(format) do
+      {{y, m, d}, {h, min, s}} = :erlang.localtime()
+      date(%NaiveDateTime{year: y, month: m, day: d, hour: h, minute: min, second: s}, format)
+    else
+      date(NaiveDateTime.local_now(), format)
     end
   end
 

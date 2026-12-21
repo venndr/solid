@@ -28,6 +28,18 @@ defmodule Solid.BinaryCondition do
   @calendar_types [Date, DateTime, NaiveDateTime, Time]
 
   @doc false
+  def eval_op(left, op, right, :liquid), do: eval_op(left, op, right)
+
+  # MG uses its original comparisons, except that invalid number/string
+  # comparisons are false in both directions. Keep Liquid's newer operators
+  # and its support for inputs that String.contains?/2 did not accept.
+  def eval_op(left, op, right, :mg),
+    do: Solid.Expression.eval_op(operand(left), op, operand(right))
+
+  defp operand(%Empty{}), do: :empty
+  defp operand(value), do: value
+
+  @doc false
   def eval_op(left, :==, right) when not is_struct(left) and not is_struct(right),
     do: left == right
 

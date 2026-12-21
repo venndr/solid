@@ -149,12 +149,72 @@ defmodule Solid.Argument do
     end
   end
 
+  @default_scopes [:iteration_vars, :vars, :counter_vars]
+
   @doc "Similar to get/4 but outputs a printable representation"
   @spec render(t, Context.t(), [Filter.t()], Keyword.t()) :: {:ok, binary, Context.t()}
   def render(arg, context, filters, opts \\ []) do
     {:ok, value, context} = get(arg, context, filters, opts)
 
-    {:ok, stringify!(value), context}
+    text =
+      if is_map(value) and not is_struct(value) and context.render_mode == :mg do
+        case {arg, filters} do
+          {%Variable{identifier: id, accesses: []}, []} ->
+            stringify_lookup!(value, {:get, id, []}, context)
+
+          {%Variable{identifier: id, accesses: [%Solid.AccessLiteral{value: key}]}, []} ->
+            stringify_lookup!(value, {:get, id, [key]}, context)
+
+          _ ->
+            stringify!(value, if(liquid_syntax?(filters), do: :liquid, else: :mg))
+        end
+      else
+        stringify!(value, context.render_mode)
+      end
+
+    {:ok, text, context}
+  end
+
+  @doc false
+  def liquid_syntax?(filters) do
+    Enum.any?(filters || [], &mixed_arguments?/1)
+  end
+
+  defp mixed_arguments?(filter),
+    do: filter.positional_arguments != [] and map_size(filter.named_arguments) != 0
+
+  # Maps have different printed representations. Keep the Liquid form
+  # for lists' virtual fields and assignments using Liquid-only syntax.
+  @doc false
+  def stringify_lookup!(value, _, _) when is_binary(value), do: value
+
+  def stringify_lookup!(value, {:get, id, [key]}, %{render_mode: :mg} = context)
+      when is_map(value) and not is_struct(value) and key in ["first", "last"] do
+    scopes = Keyword.get(context.matcher_options, :scopes, @default_scopes)
+
+    if Context.builtin_list?(context, id, scopes),
+      do: stringify!(value),
+      else: stringify!(value, :mg)
+  end
+
+  def stringify_lookup!(value, {:get, id, []}, %{render_mode: :mg} = context)
+      when is_map(value) and not is_struct(value) do
+    if Map.get(context.registers, {__MODULE__, id}) === value,
+      do: stringify!(value),
+      else: stringify!(value, :mg)
+  end
+
+  def stringify_lookup!(value, _, context), do: stringify!(value, context.render_mode)
+
+  @doc false
+  def stringify!(value, _) when is_binary(value), do: value
+  def stringify!(value, _) when is_integer(value), do: Integer.to_string(value)
+  def stringify!(value, :liquid), do: stringify!(value)
+
+  def stringify!(value, :mg) do
+    if Solid.MGFilter.printable?(value),
+      do: Solid.Object.stringify!(value),
+      else: stringify!(value)
   end
 
   @doc false
@@ -188,7 +248,6 @@ defmodule Solid.Argument do
 
   def stringify!(value), do: to_string(value)
 
-  @default_scopes [:iteration_vars, :vars, :counter_vars]
   @blank_literals [Literal.Blank, Literal.Empty]
 
   @doc """
@@ -198,6 +257,9 @@ defmodule Solid.Argument do
   """
   @spec get_operand(t, Context.t(), [Filter.t()], Keyword.t()) :: {:ok, term, Context.t()}
   def get_operand(arg, context, filters, opts \\ [])
+
+  def get_operand(arg, %{render_mode: :mg} = context, filters, opts),
+    do: do_fetch(arg, context, filters, opts, :value)
 
   def get_operand(%Literal{value: %struct{} = literal}, context, [], _opts)
       when struct in @blank_literals,
@@ -227,15 +289,33 @@ defmodule Solid.Argument do
   @doc """
   Like `get/4`, but tells a filter that fails apart from a value.
 
-  When a filter fails, the error is put in the context and `{:error, exception, context}` is
-  returned. `get/4` uses the error message as the value instead, which is what an output
-  renders.
+  In Liquid mode a filter error can return `{:error, exception, context}`.
+  `get/4` uses the message as the value in that case. In MG mode the input
+  continues through the chain and the context carries any errors.
   """
   @spec fetch(t, Context.t(), [Filter.t()], Keyword.t()) ::
           {:ok, term, Context.t()} | {:error, Exception.t(), Context.t()}
-  def fetch(arg, context, filters, opts \\ []) do
+  def fetch(arg, context, filters, opts \\ [])
+
+  def fetch(arg, context, filters, opts), do: do_fetch(arg, context, filters, opts, :output)
+
+  # The old parser reserved `empty` but treated `blank` as a variable name.
+  defp do_fetch(
+         %Literal{value: %Literal.Blank{}, loc: loc},
+         %{render_mode: :mg} = context,
+         filters,
+         opts,
+         purpose
+       ) do
+    variable = %Variable{identifier: "blank", original_name: "blank", accesses: [], loc: loc}
+    {value, resolved} = resolve(variable, context, opts)
+    error = if resolved.errors != context.errors, do: hd(resolved.errors)
+    apply_filters(value, filters, resolved, opts, purpose, {:blank, error})
+  end
+
+  defp do_fetch(arg, context, filters, opts, purpose) do
     {value, context} = resolve(arg, context, opts)
-    apply_filters(value, filters, context, opts)
+    apply_filters(value, filters, context, opts, purpose)
   end
 
   defp resolve(arg, context, opts) do
@@ -274,8 +354,10 @@ defmodule Solid.Argument do
     end
   end
 
-  # `blank` and `empty` evaluate to `""`. Only a condition operand or a `when`
-  # value keeps them as emptiness checks: see `get_operand/4`.
+  # MG exposed the atom :empty to expressions, filters and output.
+  defp do_get(%Literal{value: %Literal.Empty{}}, %{render_mode: :mg} = context, _opts),
+    do: {:ok, :empty, context}
+
   defp do_get(%Literal{value: %struct{}}, context, _options) when struct in @blank_literals,
     do: {:ok, "", context}
 
@@ -305,15 +387,46 @@ defmodule Solid.Argument do
     {:ok, start..finish//1, context}
   end
 
-  defp apply_filters(input, nil, context, _opts), do: {:ok, input, context}
-  defp apply_filters(input, [], context, _opts), do: {:ok, input, context}
+  defp apply_filters(input, filters, context, opts, purpose, literal \\ nil)
 
-  defp apply_filters(input, [filter | filters], context, opts) do
+  defp apply_filters(input, filters, context, _opts, _, _) when filters in [nil, []],
+    do: {:ok, input, context}
+
+  defp apply_filters(input, [filter | filters], context, opts, purpose, literal) do
     {args, context} = filter_args(input, filter, context, opts)
 
-    case StandardFilter.apply(filter.function, args, filter.loc, opts) do
+    {result, context} =
+      cond do
+        context.render_mode == :liquid ->
+          {StandardFilter.apply(filter.function, args, filter.loc, opts), context}
+
+        # The old parser rejected mixed positional and named arguments.
+        mixed_arguments?(filter) ->
+          {args, context} = liquid_input(args, context, literal)
+          {StandardFilter.apply(filter.function, args, filter.loc, opts), context}
+
+        true ->
+          next = if filters == [], do: purpose, else: hd(filters).function
+
+          case StandardFilter.apply(filter.function, args, filter.loc, opts, {:mg, next}) do
+            :fallback ->
+              {args, context} = liquid_input(args, context, literal)
+              {StandardFilter.apply(filter.function, args, filter.loc, opts, :builtin), context}
+
+            result ->
+              {result, context}
+          end
+      end
+
+    case result do
       {:ok, value} ->
-        apply_filters(value, filters, context, opts)
+        apply_filters(value, filters, context, opts, purpose)
+
+      {:error, exception, value} when context.render_mode == :mg ->
+        apply_filters(value, filters, Context.put_errors(context, exception), opts, purpose)
+
+      {:error, exception} when context.render_mode == :mg ->
+        apply_filters(input, filters, Context.put_errors(context, exception), opts, purpose)
 
       {:error, exception, value} ->
         {:ok, value, Context.put_errors(context, exception)}
@@ -322,6 +435,16 @@ defmodule Solid.Argument do
         {:error, exception, Context.put_errors(context, exception)}
     end
   end
+
+  # In a Liquid-only expression blank is a literal. Undo only the
+  # provisional lookup error, keeping errors from the filter arguments.
+  defp liquid_input([_ | args], context, {:blank, error}) do
+    context = if error, do: %{context | errors: List.delete(context.errors, error)}, else: context
+    {["" | args], context}
+  end
+
+  defp liquid_input([:empty | args], context, _), do: {["" | args], context}
+  defp liquid_input(args, context, _), do: {args, context}
 
   defp filter_args(input, %{positional_arguments: args, named_arguments: named}, context, opts)
        when map_size(named) == 0 do

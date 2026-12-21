@@ -80,12 +80,19 @@ defmodule Solid do
     @type t :: %__MODULE__{
             parsed_template: Parser.parse_tree(),
             plan: RenderPlan.t() | nil,
+            plan_version: pos_integer(),
             parser: module() | nil,
             tags: %{String.t() => module}
           }
 
     @enforce_keys [:parsed_template]
-    defstruct [:parsed_template, :plan, :parser, tags: Solid.Tag.default_tags()]
+    defstruct [
+      :parsed_template,
+      :plan,
+      :parser,
+      plan_version: RenderPlan.version(),
+      tags: Solid.Tag.default_tags()
+    ]
 
     @doc false
     def new(entries), do: %__MODULE__{parsed_template: entries}
@@ -209,6 +216,7 @@ defmodule Solid do
     with {:ok, parse_tree} <- Parser.parse_template(text, opts) do
       tags = Keyword.get(opts, :tags, Solid.Tag.default_tags())
       plan = if tags == Solid.Tag.default_tags(), do: RenderPlan.compile(parse_tree)
+
       {:ok, %Template{parsed_template: parse_tree, plan: plan, tags: tags, parser: parser}}
     else
       {:error, errors} -> {:error, template_error(text, errors)}
@@ -261,6 +269,11 @@ defmodule Solid do
   `{:error, errors, partial_output}`. Use `IO.chardata_to_string/1` if the
   output includes Unicode code points from a legacy `raw` block.
 
+  A failed filter passes its input to the next filter. MG reports errors
+  separately from the rendered page. Invalid ordering comparisons between
+  numbers and strings evaluate to false. Use `render_with_errors/3` for
+  upstream filter semantics and inline diagnostics.
+
   ## Options
 
   - `file_system`: a tuple of {FileSystemModule, options} for the `render` and legacy `include` tags. The default `Solid.BlankFileSystem` returns an error. Use `Solid.LocalFileSystem` or implement `Solid.FileSystem` to supply partials.
@@ -270,7 +283,9 @@ defmodule Solid do
     parse each returned source string separately. For an in-memory file system,
     see `Solid.FileSystem.prepare/1`.
 
-  - `custom_filters`: a module name where additional filters are defined. The base filters (those from `Solid.StandardFilter`) still can be used, however, custom filters always take precedence. May also be a function that receives the filter name and the arguments and must return `{:ok, term} | :error`.
+  - `custom_filters`: a module whose filters take precedence over built-in filters.
+    May also be a function that receives the filter name and the arguments and
+    must return `{:ok, term} | :error`.
 
   - `strict_variables`: if `true`, it collects an error when a variable is referenced in the template, but not given in the map
 

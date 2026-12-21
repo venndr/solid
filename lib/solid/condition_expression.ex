@@ -109,15 +109,24 @@ defmodule Solid.ConditionExpression do
         options
       )
 
-    case BinaryCondition.eval({left_argument, condition.operator, right_argument}) do
-      {:ok, result} -> eval_child_condition(result, condition, context, options)
+    case BinaryCondition.eval_op(
+           left_argument,
+           condition.operator,
+           right_argument,
+           context.render_mode
+         ) do
       {:error, reason} -> {:error, build_error(reason, condition.loc), context}
+      result -> eval_child_condition(result, condition, context, options)
     end
   end
 
   def eval(%UnaryCondition{} = condition, context, options) do
     {:ok, argument, context} =
-      Argument.get(condition.argument, context, condition.argument_filters, options)
+      if context.render_mode == :mg do
+        Argument.get_operand(condition.argument, context, condition.argument_filters, options)
+      else
+        Argument.get(condition.argument, context, condition.argument_filters, options)
+      end
 
     UnaryCondition.eval(argument)
     |> eval_child_condition(condition, context, options)

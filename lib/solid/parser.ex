@@ -471,6 +471,9 @@ defmodule Solid.Parser do
           {:error, reason, loc} when tag_name == "render" ->
             legacy_render(original, {:error, reason, loc, context})
 
+          {:error, reason, loc} when tag_name == "include" ->
+            legacy_include(original, {:error, reason, loc, context})
+
           {:error, reason, loc} ->
             {:error, reason, loc, context}
 
@@ -487,6 +490,18 @@ defmodule Solid.Parser do
 
       {:error, reason, rest, loc} ->
         {:error, reason, loc, %{original | rest: rest, line: loc[:line], column: loc[:column]}}
+    end
+  end
+
+  # Older include bindings allow the alias to touch "as", e.g. "asitem".
+  defp legacy_include(context, error) do
+    with true <- context.opts[:mg_syntax],
+         true <- Solid.Tag.enabled?("include", Solid.Tags.IncludeTag, context),
+         {:ok, data, rest, _, _, _} <- Solid.Parser.Legacy.include(context.rest) do
+      {:ok, [tag: [{Solid.Tag.Include, data}]],
+       skip(context, byte_size(context.rest) - byte_size(rest))}
+    else
+      _ -> error
     end
   end
 

@@ -20,8 +20,8 @@ defmodule Solid.Partial do
         source = if is_struct(file, Prepared), do: file.source, else: file
         cached(source, context, options)
 
-      {:ok, %Prepared{grammar: nil, result: result}} ->
-        loaded(result, context, options)
+      {:ok, %Prepared{grammar: nil} = file} ->
+        loaded(RenderPlan.prepared(file), context, options)
 
       {:ok, file} ->
         source = if is_struct(file, Prepared), do: file.source, else: file

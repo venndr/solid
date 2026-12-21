@@ -12,18 +12,52 @@ defmodule Solid.StandardFilter do
 
   @spec apply(String.t(), list(), Solid.Parser.Loc.t(), keyword()) ::
           {:ok, any()} | {:error, Exception.t(), any()} | {:error, Exception.t()}
-  def apply(filter, args, loc, opts) do
-    custom = opts[:custom_filters] || Application.get_env(:solid, :custom_filters, __MODULE__)
+  def apply(filter, args, loc, opts, mode \\ :liquid) do
+    result = dispatch(filter, args, loc, opts, mode)
 
-    with :error <- apply_custom(custom, filter, args, loc, opts),
-         :error <- apply_filter(__MODULE__, filter, args, loc, opts) do
-      if Keyword.get(opts, :strict_filters, false) do
-        {:error, %Solid.UndefinedFilterError{loc: loc, filter: filter}, List.first(args)}
-      else
-        {:ok, List.first(args)}
-      end
+    case result do
+      :error ->
+        if Keyword.get(opts, :strict_filters, false) do
+          {:error, %Solid.UndefinedFilterError{loc: loc, filter: filter}, List.first(args)}
+        else
+          {:ok, List.first(args)}
+        end
+
+      result ->
+        result
     end
   end
+
+  # An MG built-in that could not operate on its input can fall back
+  # without invoking application code a second time.
+  defp dispatch(filter, args, loc, opts, :builtin),
+    do: apply_filter(__MODULE__, filter, liquid_args(args), loc, opts)
+
+  defp dispatch(filter, args, loc, opts, mode) do
+    custom = opts[:custom_filters] || Application.get_env(:solid, :custom_filters, __MODULE__)
+
+    case custom_filter(custom, filter, args, loc, opts, mode) do
+      :error when mode == :liquid -> apply_filter(__MODULE__, filter, args, loc, opts)
+      :error -> Solid.MGFilter.call(filter, args, opts, elem(mode, 1))
+      {:error, _} when mode != :liquid -> :error
+      result -> result
+    end
+  end
+
+  # The legacy empty literal is an atom. If a custom filter cannot operate
+  # on that type, keep its existing Liquid behaviour with an empty string.
+  defp custom_filter(custom, filter, [:empty | _] = args, loc, opts, {:mg, _}) do
+    apply_custom(custom, filter, args, loc, opts)
+  rescue
+    _ in [ArithmeticError, FunctionClauseError, Protocol.UndefinedError] ->
+      apply_custom(custom, filter, liquid_args(args), loc, opts)
+  end
+
+  defp custom_filter(custom, filter, args, loc, opts, _),
+    do: apply_custom(custom, filter, args, loc, opts)
+
+  defp liquid_args([:empty | rest]), do: ["" | rest]
+  defp liquid_args(args), do: args
 
   defp apply_custom(__MODULE__, _, _, _, _), do: :error
 
@@ -293,10 +327,12 @@ defmodule Solid.StandardFilter do
   def date(date, format) when format in [nil, ""] or is_struct(format, Empty), do: date
 
   def date(date, format) when (is_map(date) or date in ["now", "today"]) and is_binary(format) do
-    if calendar_format?(format) do
+    if Solid.DateFormat.calendar_format?(format) do
       date |> calendar_date() |> strftime(format)
     else
-      if date_width_too_large?(format), do: raise(%Solid.ArgumentError{message: "internal"})
+      if Solid.DateFormat.width_too_large?(format),
+        do: raise(%Solid.ArgumentError{message: "internal"})
+
       date = if is_map(date), do: date, else: NaiveDateTime.utc_now()
       strftime_extended(date, format)
     end
@@ -343,16 +379,8 @@ defmodule Solid.StandardFilter do
     %NaiveDateTime{year: y, month: m, day: d, hour: h, minute: min, second: s}
   end
 
-  # A single numeric field needs no formatter options or directive parsing.
-  defp strftime(%{year: year}, "%Y") when year in 1000..9999, do: Integer.to_string(year)
-
-  for {field, format} <- [day: "%d", month: "%m", hour: "%H", minute: "%M", second: "%S"] do
-    defp strftime(%{unquote(field) => n}, unquote(format)) when n in 0..99,
-      do: <<?0 + div(n, 10), ?0 + rem(n, 10)>>
-  end
-
   defp strftime(date, format) do
-    Calendar.strftime(date, format)
+    Solid.DateFormat.strftime(date, format)
   rescue
     _ -> ""
   end
@@ -361,31 +389,6 @@ defmodule Solid.StandardFilter do
     Calendar.strftime(date, expand_directives(format, date))
   rescue
     _ -> ""
-  end
-
-  # Ordinary strftime directives have neither a width nor a Liquid
-  # extension. Skip both regular expressions for those formats. Route
-  # every flag, digit and unknown directive through the full checks.
-  defp calendar_format?(<<"%", c, rest::binary>>) when c in ~c"%aAbBcdDeFhHIjmMpPrRsStuUwWxXyYzZ",
-    do: calendar_format?(rest)
-
-  defp calendar_format?(<<"%", _::binary>>), do: false
-  defp calendar_format?(<<_, rest::binary>>), do: calendar_format?(rest)
-  defp calendar_format?(<<>>), do: true
-
-  # `Calendar.strftime/2` pads a directive such as `%10d` to whatever width it is given, one
-  # character at a time, so a huge width takes seconds and gigabytes. A width has no leading
-  # zero (`0` is a flag), so more than 4 digits is always too large. `%%` is a literal `%`, so
-  # digits after it are text.
-  @date_max_width 1000
-
-  defp date_width_too_large?(format) do
-    ~r/%%|%[-_0^#]*(\d+)/
-    |> Regex.scan(format, capture: :all_but_first)
-    |> Enum.any?(fn
-      [width] -> byte_size(width) > 4 or String.to_integer(width) > @date_max_width
-      [] -> false
-    end)
   end
 
   # Replaces the directives that `Calendar.strftime/2` does not have. `%%` is matched so that the

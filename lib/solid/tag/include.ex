@@ -22,8 +22,9 @@ defmodule Solid.Tag.Include do
     |> optional(
       ignore(gap)
       |> ignore(string("as"))
-      |> ignore(gap)
+      |> ignore(space)
       |> concat(Argument.argument_name())
+      |> lookahead_not(string(":"))
     )
     |> tag(:binding)
 

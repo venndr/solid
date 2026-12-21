@@ -143,14 +143,17 @@ defmodule Solid.RenderingTest do
              Solid.render!(template, data, scopes: [:counter_vars, :iteration_vars])
   end
 
-  test "a missing struct matcher does not leak a lower scope's value" do
+  test "a missing struct matcher falls through to the next scope only in MG" do
     data = %{"i" => %{"x" => "outer"}, "list" => [~D[2026-01-02]]}
 
-    for expr <- ["{{ i.x }}", "{{ forloop.index }}{{ i.x }}"] do
+    for {expr, prefix} <- [{"{{ i.x }}", ""}, {"{{ forloop.index }}{{ i.x }}", "1"}] do
       template = Solid.parse!("{% for i in list %}#{expr}{% endfor %}")
-      result = Solid.render!(template, data)
-      assert result == Solid.render!(%{template | plan: nil}, data)
-      refute IO.iodata_to_binary(result) =~ "outer"
+
+      for page <- [template, %{template | plan: nil}] do
+        assert IO.iodata_to_binary(Solid.render!(page, data)) == prefix <> "outer"
+        assert {:ok, result, []} = Solid.render_with_errors(page, data)
+        assert IO.iodata_to_binary(result) == prefix
+      end
     end
   end
 

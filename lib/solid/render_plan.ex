@@ -26,6 +26,11 @@ defmodule Solid.RenderPlan do
 
   @type t :: [term()]
 
+  # Older plans folded blank and empty before the render mode was known.
+  # The cached tree still has the original literals and source locations.
+  @version 1
+  def version, do: @version
+
   # Use only functions exported by the library. Template input never creates
   # atoms or code, and external captures work with Macro.escape in ~LIQUID.
   # Property filters call match/3 with the current render options, so a
@@ -101,7 +106,7 @@ defmodule Solid.RenderPlan do
     with true <- template.tags == Solid.Tag.default_tags(),
          true <- builtin_matchers?(),
          partials when partials != :fallback <- options(opts, nil) do
-      {template.plan, partials}
+      {current_plan(template), partials}
     else
       _ -> {template.parsed_template, nil}
     end
@@ -172,9 +177,16 @@ defmodule Solid.RenderPlan do
   def compile([%Object{filters: []}]), do: nil
   def compile(entries), do: body(entries)
 
+  defp current_plan(%{plan_version: @version, plan: plan}), do: plan
+  defp current_plan(%{parsed_template: tree}), do: body(tree)
+
   # Prepared files retain their original tree for strict and custom renders.
   def partial(%{plan: nil, parsed_template: tree}), do: partial_tree(tree)
-  def partial(%{plan: plan}), do: partial_plan(plan)
+  def partial(template), do: partial_plan(current_plan(template))
+
+  def prepared(%{parsed: {:ok, %{plan_version: @version}}, result: result}), do: result
+  def prepared(%{parsed: {:ok, template}}), do: {:ok, partial(template)}
+  def prepared(%{result: result}), do: result
 
   defp partial_tree([%Text{text: text}]), do: text
   defp partial_tree(tree), do: partial_plan(body(tree))
@@ -404,7 +416,8 @@ defmodule Solid.RenderPlan do
              argument_filters: []
            }
          } = tag
-       ) do
+       )
+       when not is_struct(value, Literal.Blank) do
     case {Solid.UnaryCondition.eval(value) == (tag.tag_name == :if), tag.elsifs} do
       {true, _} ->
         block(tag.body)
@@ -564,12 +577,14 @@ defmodule Solid.RenderPlan do
     end
   end
 
-  # Only operands preserve the blank and empty sentinels. An assignment,
-  # filter input or case subject sees an ordinary empty string.
+  # MG can resolve blank as a variable. Leave it and non-comparison uses
+  # of empty on the tree so a plan can be shared by both render modes.
+  defp operand(%Literal{value: %Literal.Blank{}}), do: :unsupported
   defp operand(%Literal{value: value}), do: value
   defp operand(arg), do: argument(arg)
 
-  defp argument(%Literal{value: %struct{}}) when struct in [Literal.Blank, Literal.Empty], do: ""
+  defp argument(%Literal{value: %Literal.Empty{}}), do: :unsupported
+  defp argument(%Literal{value: %Literal.Blank{}}), do: :unsupported
   defp argument(%Literal{value: value}), do: value
 
   # Map.first and Map.size are virtual properties even when the map has no
@@ -577,6 +592,11 @@ defmodule Solid.RenderPlan do
   defp argument(%Variable{identifier: name, accesses: accesses})
        when is_binary(name) and name not in ["size", "first"] do
     case accesses do
+      # An unbound subscript may be a literal map key in MG. The list
+      # matcher also has a virtual last property, so resolve this on the tree.
+      [%AccessVariable{variable: %Variable{identifier: "last", accesses: []}}] ->
+        :unsupported
+
       [%AccessVariable{variable: index}] ->
         case argument(index) do
           :unsupported -> :unsupported
