@@ -270,11 +270,14 @@ defmodule Solid.Renderer do
               not is_map_key(args, key) and is_binary(:erlang.map_get(key, context.counter_vars)),
        do: :erlang.map_get(key, context.counter_vars)
 
-  defp value({:get, key, [field]}, args, context, :include)
-       when not is_map_key(context.iteration_vars, key) and not is_map_key(context.vars, key) and
-              not is_struct(:erlang.map_get(key, args)) and
-              is_binary(:erlang.map_get(field, :erlang.map_get(key, args))),
-       do: :erlang.map_get(field, :erlang.map_get(key, args))
+  defp value({:get, key, [field] = path}, args, context, :include)
+       when not is_map_key(context.iteration_vars, key) and not is_map_key(context.vars, key) do
+    case args do
+      %{^key => %{^field => result} = item} when not is_struct(item) and plain(result) -> result
+      %{^key => item} -> access(item, path)
+      _ -> fetch(context.counter_vars, key, path)
+    end
+  end
 
   defp value({:get, key, path}, args, context, :include) do
     cond do

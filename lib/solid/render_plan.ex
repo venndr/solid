@@ -173,7 +173,7 @@ defmodule Solid.RenderPlan do
         {:ok, {:inline, :lists.reverse(acc, [text])}}
 
       {pos, 1} ->
-        with <<before::binary-size(pos), "{{", rest::binary>> <- text,
+        with <<before::binary-size(^pos), "{{", rest::binary>> <- text,
              {:out, value, rest} <- output(rest, source, acc) do
           acc = if pos == 0, do: acc, else: [before | acc]
           scan(rest, source, pattern, [{:out, value} | acc])
@@ -215,8 +215,8 @@ defmodule Solid.RenderPlan do
     size = byte_size(name)
 
     case text do
-      <<" ", ^name::binary-size(size), ".", field::binary>> -> output_field(name, field)
-      <<^name::binary-size(size), ".", field::binary>> -> output_field(name, field)
+      <<" ", ^name::binary-size(^size), ".", field::binary>> -> output_field(name, field)
+      <<^name::binary-size(^size), ".", field::binary>> -> output_field(name, field)
       _ -> output(text, source)
     end
   end
@@ -227,10 +227,10 @@ defmodule Solid.RenderPlan do
     size = Solid.Lexer.identifier_size(field)
 
     case field do
-      <<key::binary-size(size), " }}", tail::binary>> when key != "contains" ->
+      <<key::binary-size(^size), " }}", tail::binary>> when key != "contains" ->
         {:out, {:get, name, [key]}, tail}
 
-      <<key::binary-size(size), "}}", tail::binary>> when key != "contains" ->
+      <<key::binary-size(^size), "}}", tail::binary>> when key != "contains" ->
         {:out, {:get, name, [key]}, tail}
 
       _ ->
@@ -246,8 +246,8 @@ defmodule Solid.RenderPlan do
     size = Solid.Lexer.quoted_size(text)
 
     case text do
-      <<_, value::binary-size(size), _, " ", rest::binary>> -> output_end(rest, source, value)
-      <<_, value::binary-size(size), _, rest::binary>> -> output_end(rest, source, value)
+      <<_, value::binary-size(^size), _, " ", rest::binary>> -> output_end(rest, source, value)
+      <<_, value::binary-size(^size), _, rest::binary>> -> output_end(rest, source, value)
       _ -> nil
     end
   end
@@ -312,8 +312,8 @@ defmodule Solid.RenderPlan do
     size = Solid.Lexer.identifier_size(text)
 
     case text do
-      <<name::binary-size(size), " ", rest::binary>> when name != "contains" -> {name, rest}
-      <<name::binary-size(size), rest::binary>> when name != "contains" -> {name, rest}
+      <<name::binary-size(^size), " ", rest::binary>> when name != "contains" -> {name, rest}
+      <<name::binary-size(^size), rest::binary>> when name != "contains" -> {name, rest}
       _ -> nil
     end
   end
