@@ -433,10 +433,33 @@ defmodule Solid.Lexer do
   defp comparison_operator(?<), do: :<
   defp comparison_operator(?>), do: :>
 
+  # Length-only tokens for interpolated partials. Reuse the ordinary
+  # lexer rules without allocating a token or copying the remaining text.
+  @doc false
+  def identifier_size(<<c, rest::binary>>) when c in ?a..?z or c in ?A..?Z or c == ?_,
+    do: identifier_end(rest, 1)
+
+  def identifier_size(_), do: nil
+
+  @doc false
+  def quoted_size(<<quote, rest::binary>>) do
+    case string_end(rest, quote, 1, 1, 0) do
+      {:ok, len, 1, _} -> len
+      _ -> nil
+    end
+  end
+
   # Count the byte length of the identifier at the front of the input. An
   # identifier is always a contiguous slice, so the caller grabs it with a single
   # `binary_part/3` instead of accumulating and reversing a byte buffer. `rest`
-  # walks forward one byte at a time while `len` counts the bytes consumed.
+  # consumes a common run of four lowercase letters or underscores at once.
+  defguardp lower_or_underscore(c) when c in ?a..?z or c == ?_
+
+  defp identifier_end(<<a, b, c, d, rest::binary>>, len)
+       when lower_or_underscore(a) and lower_or_underscore(b) and lower_or_underscore(c) and
+              lower_or_underscore(d),
+       do: identifier_end(rest, len + 4)
+
   defp identifier_end(rest, len) do
     case rest do
       <<char, rest::binary>>
@@ -505,6 +528,11 @@ defmodule Solid.Lexer do
   # String contents are copied verbatim (no escaping), so the value is a
   # contiguous slice between the quotes. Count its byte length while tracking
   # line/column for the location metadata.
+  defp string_end(<<a, b, c, d, rest::binary>>, quotes, line, column, len)
+       when a != quotes and b != quotes and c != quotes and d != quotes and
+              a != ?\n and b != ?\n and c != ?\n and d != ?\n,
+       do: string_end(rest, quotes, line, column + 4, len + 4)
+
   defp string_end(text, quotes, line, column, len) do
     case text do
       "" ->

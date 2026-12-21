@@ -1,3 +1,15 @@
+# v0.21.0-mg
+
+## Performance
+
+* Pass ordinary Liquid source strings through the existing file system.
+  Solid can now render text, field lookups and simple filters without
+  building a complete syntax tree for each raw partial.
+* Keep `Solid.FileSystem.prepare/1` optional. Each tag still reads the file
+  system. Explicit cache adapters, custom syntax and host matchers retain
+  their callbacks.
+* Speed up common UTC date formats and ASCII case conversion.
+
 # v0.20.1-mg
 
 ## MG compatibility

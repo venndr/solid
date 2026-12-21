@@ -12,7 +12,9 @@ defmodule Solid.Partial do
   @max_partials 32
 
   # Always ask the file system, including for repeated or dynamic names.
-  def load(name, loc, %{partials: {module, instance, memo}} = context, options) do
+  def load(name, loc, context, options, mode \\ :reuse)
+
+  def load(name, loc, %{partials: {module, instance, memo}} = context, options, mode) do
     case Solid.FileSystem.read(module, name, instance) do
       {:ok, file} when is_tuple(memo) ->
         source = if is_struct(file, Prepared), do: file.source, else: file
@@ -24,12 +26,15 @@ defmodule Solid.Partial do
       {:ok, file} ->
         source = if is_struct(file, Prepared), do: file.source, else: file
 
-        case memo do
-          %{^source => template} ->
-            {:ok, template, context, options}
+        cond do
+          mode == :once ->
+            loaded(RenderPlan.parse_partial(source), context, options)
 
-          _ ->
-            result = compile_for_render(source)
+          is_map_key(memo, source) ->
+            {:ok, :erlang.map_get(source, memo), context, options}
+
+          true ->
+            result = RenderPlan.parse_partial(source)
             context = remember(result, source, context)
             loaded(result, context, options)
         end
@@ -39,7 +44,7 @@ defmodule Solid.Partial do
     end
   end
 
-  def load(name, loc, context, options) do
+  def load(name, loc, context, options, _) do
     options = Keyword.put(options, :tags, context.tags)
 
     case load(name, context, options) do
@@ -148,13 +153,6 @@ defmodule Solid.Partial do
   defp missing(error, loc, context) do
     error = if Map.has_key?(error, :loc), do: %{error | loc: loc}, else: error
     {:error, "This liquid context does not allow includes.", Context.put_errors(context, error)}
-  end
-
-  defp compile_for_render(source) do
-    case Solid.Parser.parse_partial(source, &RenderPlan.output/1) do
-      {:ok, prefix, tree} -> {:ok, RenderPlan.partial(prefix, tree)}
-      {:error, errors} -> {:error, Solid.template_error(source, errors)}
-    end
   end
 
   # Strict mode and custom matchers can still use the original parse tree.

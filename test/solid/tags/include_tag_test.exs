@@ -285,6 +285,51 @@ defmodule Solid.Tags.IncludeTagTest do
     end
   end
 
+  test "raw interpolations match the full parser, including nested fields and filter errors" do
+    data = %{
+      "items" => [%{"a" => "Æther", "a-b" => "&amp;", "b?" => false}],
+      "item2" => %{"a" => "other"},
+      "n" => 1,
+      "zero" => 0
+    }
+
+    for tag <- ["include", "render"],
+        source <- [
+          "{{ item.a }}/{{item.a-b}}/{{ item.b? }}/{{ item2.a }}",
+          "{{item.a | upcase}}/{{ item.a-b | escape_once }}/{{ item.a-b | escape }}",
+          "{{item.b? | default: '}}'}}/{{ item.a | append: '{{' }}",
+          "{{item.a | upcase_extra}}/{{ item.a | escape_once_more }}",
+          "{{ item.a }}\n\n▲ {{ n | divided_by: zero }}\n{{ n | modulo: zero }}",
+          "{{ n | divided_by: zero }}\n{{ 'not closed }}",
+          "{{ item.contains }}",
+          "{{ item.a }}{{ item..a }}",
+          "{{ item.a }}  {{- item2.a -}}  end",
+          "{{ item.a }}  {%- if item.a %} ok {% endif %}",
+          "{{ item.a }} " <> String.duplicate("μ\n", 1500) <> "{{ n | divided_by: zero }}",
+          "{{ item.a }}{{ item.a -}}\n {{ item['a'] }}",
+          "{{ 'line\nbreak' }} {{ n | divided_by: zero }}",
+          "{{ item.a }}\n{% assign item = 'changed' %}{{ item }}"
+        ] do
+      page =
+        Solid.parse!("{% #{tag} 'row', item: items[0], item2: item2, n: n, zero: zero %}")
+
+      opts = [file_system: {Files, %{"row" => source}}]
+
+      reference =
+        Solid.render_with_errors(page, data, [cache_module: Solid.Caching.NoCache] ++ opts)
+
+      assert Solid.render_with_errors(page, data, opts) === reference, "#{tag} #{source}"
+    end
+  end
+
+  test "filter locations reflect byte offsets in raw partials and errors stay in source order" do
+    page = Solid.parse!("{% include 'row' %}")
+    files = %{"row" => "a\né {{ n | divided_by: zero }}\n{{n|modulo:zero}}"}
+    data = %{"n" => 1, "zero" => 0}
+    assert {:ok, _, errors} = Solid.render_with_errors(page, data, file_system: {Files, files})
+    assert Enum.map(errors, & &1.loc) == [%Loc{line: 2, column: 11}, %Loc{line: 3, column: 5}]
+  end
+
   test "prepared files still honor the caller's tags and conditional filter setting" do
     files =
       Solid.FileSystem.prepare(%{

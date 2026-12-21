@@ -17,7 +17,7 @@ Pin the MG release in your project's `mix.exs`.
 
 ```elixir
 defp deps do
-  [{:solid, github: "venndr/solid", tag: "v0.20.1-mg"}]
+  [{:solid, github: "venndr/solid", tag: "v0.21.0-mg"}]
 end
 ```
 
@@ -192,9 +192,9 @@ and pass the resulting map as the `:tags` option to `Solid.parse/2`.
 
 ### In-memory partials
 
-To avoid file reads during rendering, load the sources into a map once.
-If the same templates serve many requests, call `Solid.FileSystem.prepare/1`
-when you build the map. Pass the same parser options to `Solid.FileSystem.prepare/2` if you use a custom grammar. Both `include` and `render` can use it.
+Pass a map of Liquid source strings to your file system. Both `include`
+and `render` accept raw sources. Solid reads each requested partial at
+render time, so a new or changed template is visible immediately.
 
 ```elixir
 defmodule MemoryFileSystem do
@@ -212,19 +212,18 @@ defmodule MemoryFileSystem do
 end
 
 sources = %{"header.liquid" => "<h1>{{ title }}</h1>"}
-templates = Solid.FileSystem.prepare(sources)
 page = Solid.parse!("{% include 'header' %}")
-opts = [file_system: {MemoryFileSystem, templates}]
+opts = [file_system: {MemoryFileSystem, sources}]
 Solid.render!(page, %{"title" => "Welcome"}, opts) |> IO.iodata_to_binary()
 # => "<h1>Welcome</h1>"
 ```
 
-The prepared map holds the source and its parse result. Each render still
-uses the current data. Rebuild the map when the templates change. Solid
-reports syntax errors when a partial is used and parses the original source
-if the caller uses different tags or enables filters in conditions.
-
-You can also pass `sources` directly if you use the templates only once.
+For stable templates reused across requests, you can optionally pass
+`Solid.FileSystem.prepare(sources)` instead. This map holds each source
+and its parse result. For a custom grammar, pass the same parser options
+to `Solid.FileSystem.prepare/2`. Rebuild the map when the templates change.
+Solid reports syntax errors when a partial is used and parses the original
+source if the caller changes the parser, tags or conditional filter setting.
 
 ## Caching
 

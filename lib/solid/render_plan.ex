@@ -43,22 +43,69 @@ defmodule Solid.RenderPlan do
 
   defguardp ordinary_map(value) when is_map(value) and not is_struct(value)
 
-  # Prepared lookups handle numbers directly. An application can implement
-  # the matcher protocol for Integer or Float, so check both before selecting.
-  def select(%{plan: plan, parsed_template: tree, tags: _}, context, opts)
-      when is_list(plan) and context.matcher_module == Solid.Matcher and
+  # Build a single context after choosing whether to use the plan.
+  # Keep older templates that predate :tags or :plan on the original tree.
+  def start(%{plan: plan, tags: tags} = template, data, Solid.Matcher, opts, mode)
+      when is_list(plan) and ordinary_map(data) do
+    {entries, state} = select(template, opts)
+
+    {entries,
+     %Solid.Context{
+       counter_vars: data,
+       tags: tags,
+       matcher_options: opts,
+       render_mode: mode,
+       partials: state
+     }}
+  end
+
+  def start(template, data, matcher, opts, mode) do
+    tags = Map.get(template, :tags, Solid.Tag.default_tags())
+
+    context =
+      case data do
+        %Solid.Context{} ->
+          %{
+            data
+            | matcher_module: matcher,
+              matcher_options: opts,
+              tags: tags,
+              partials: nil,
+              render_mode: mode
+          }
+
+        _ ->
+          %Solid.Context{
+            counter_vars: data,
+            render_mode: mode,
+            matcher_module: matcher,
+            matcher_options: opts,
+            tags: tags
+          }
+      end
+
+    case template do
+      %{plan: plan, tags: _}
+      when is_list(plan) and matcher == Solid.Matcher and
              ordinary_map(context.counter_vars) and ordinary_map(context.vars) and
-             ordinary_map(context.iteration_vars) do
-    with true <- context.tags == Solid.Tag.default_tags(),
-         true <- builtin_matchers?(),
-         partials when partials != :fallback <- options(opts, nil) do
-      {plan, %{context | partials: partials}}
-    else
-      _ -> {tree, context}
+             ordinary_map(context.iteration_vars) ->
+        {entries, state} = select(template, opts)
+        {entries, %{context | partials: state}}
+
+      _ ->
+        {template.parsed_template, context}
     end
   end
 
-  def select(template, context, _), do: {template.parsed_template, context}
+  defp select(template, opts) do
+    with true <- template.tags == Solid.Tag.default_tags(),
+         true <- builtin_matchers?(),
+         partials when partials != :fallback <- options(opts, nil) do
+      {template.plan, partials}
+    else
+      _ -> {template.parsed_template, nil}
+    end
+  end
 
   # Host applications may replace any of the built-ins. Never bypass
   # their protocol implementations with direct field reads.
@@ -72,6 +119,7 @@ defmodule Solid.RenderPlan do
 
   # Resolve the file system and cache once per render. Explicit NoCache
   # and non-default parser settings use the regular partial loader.
+  defp options([file_system: {fs, instance}], nil), do: {fs, instance, %{}}
   defp options([], {:cache, _}), do: nil
   defp options([], :external), do: nil
   defp options([], partials), do: partials
@@ -125,13 +173,58 @@ defmodule Solid.RenderPlan do
   def compile(entries), do: body(entries)
 
   # Prepared files retain their original tree for strict and custom renders.
-  def partial(%{plan: nil, parsed_template: tree}), do: partial([], tree)
+  def partial(%{plan: nil, parsed_template: tree}), do: partial_tree(tree)
   def partial(%{plan: plan}), do: partial_plan(plan)
 
-  def partial([], [%Text{text: text}]), do: text
-  def partial([text], []) when is_binary(text), do: text
-  def partial(prefix, []), do: {:inline, :lists.reverse(prefix)}
-  def partial(prefix, tree), do: partial_plan(:lists.reverse(prefix, body(tree)))
+  defp partial_tree([%Text{text: text}]), do: text
+  defp partial_tree(tree), do: partial_plan(body(tree))
+
+  @on_load :init_pattern
+  defp init_pattern do
+    key = {__MODULE__, :brace}
+
+    if :persistent_term.get(key, nil) == nil,
+      do: :persistent_term.put(key, :binary.compile_pattern("{"))
+
+    :ok
+  end
+
+  # Read text and simple output expressions directly into the render plan.
+  # Evaluate data and filters only after validating the whole template.
+  def parse_partial(text) do
+    scan(text, text, :persistent_term.get({__MODULE__, :brace}), [])
+  end
+
+  defp scan("", _, _, acc), do: {:ok, {:inline, :lists.reverse(acc)}}
+
+  defp scan(text, source, pattern, acc) do
+    case :binary.match(text, pattern) do
+      :nomatch when acc == [] ->
+        {:ok, text}
+
+      :nomatch ->
+        {:ok, {:inline, :lists.reverse(acc, [text])}}
+
+      {pos, 1} ->
+        with <<before::binary-size(^pos), "{{", rest::binary>> <- text,
+             {:out, value, rest} <- output(rest, source, acc) do
+          acc = if pos == 0, do: acc, else: [before | acc]
+          scan(rest, source, pattern, [{:out, value} | acc])
+        else
+          _ -> parse_remainder(source, text, acc)
+        end
+    end
+  end
+
+  # Resume at the start of this text run so a trimming delimiter can
+  # remove the preceding whitespace. Completed outputs need no second parse.
+  defp parse_remainder(source, rest, acc) do
+    case Solid.Parser.parse_remainder(source, rest) do
+      {:ok, tree} when acc == [] -> {:ok, partial_tree(tree)}
+      {:ok, tree} -> {:ok, partial_plan(:lists.reverse(acc, body(tree)))}
+      {:error, errors} -> {:error, Solid.template_error(source, errors)}
+    end
+  end
 
   defp partial_plan(plan) do
     if read_only?(plan), do: {:inline, plan}, else: {:plan, plan}
@@ -147,52 +240,116 @@ defmodule Solid.RenderPlan do
   defp read_only?([{:block, body} | rest]), do: read_only?(body) and read_only?(rest)
   defp read_only?(_), do: false
 
-  # Compile common token sequences without constructing intermediate
-  # objects, variable accesses and filters. Other shapes use Object.parse/1.
-  @doc false
-  def output([{:identifier, _, key}, {:dot, _}, {:identifier, _, field}, {:end, _}])
-      when key not in ["size", "first"], do: {:out, {:get, key, [field]}}
+  # Outputs of consecutive fields on one object can share the validated
+  # object name. A different prefix goes through the normal scanner.
+  @compile {:inline, output: 3, output: 2, output_end: 3, identifier: 1}
 
-  def output([token, {:end, _}]) do
-    case scalar(token) do
-      :unsupported -> :fallback
-      expr -> {:out, expr}
+  defp output(text, source, [{:out, {:get, name, [_]}} | _]) do
+    size = byte_size(name)
+
+    case text do
+      <<" ", ^name::binary-size(^size), ".", field::binary>> -> output_field(name, field)
+      <<^name::binary-size(^size), ".", field::binary>> -> output_field(name, field)
+      _ -> output(text, source)
     end
   end
 
-  def output([token, {:pipe, _}, {:identifier, loc, name}, {:end, _}]) do
-    with {:ok, fun} <- Map.fetch(@filters, {name, 1}),
-         input when input != :unsupported <- scalar(token) do
-      {:out, {:call, fun, Solid.Parser.Loc.new(loc), input}}
-    else
-      _ -> :fallback
+  defp output(text, source, _), do: output(text, source)
+
+  defp output_field(name, field) do
+    size = Solid.Lexer.identifier_size(field)
+
+    case field do
+      <<key::binary-size(^size), " }}", tail::binary>> when key != "contains" ->
+        {:out, {:get, name, [key]}, tail}
+
+      <<key::binary-size(^size), "}}", tail::binary>> when key != "contains" ->
+        {:out, {:get, name, [key]}, tail}
+
+      _ ->
+        nil
     end
   end
 
-  def output([token, {:pipe, _}, {:identifier, loc, name}, {:colon, _}, arg, {:end, _}]) do
-    with {:ok, fun} <- Map.fetch(@filters, {name, 2}),
-         input when input != :unsupported <- scalar(token),
-         arg when arg != :unsupported <- scalar(arg) do
-      {:out, {:call, fun, Solid.Parser.Loc.new(loc), input, arg}}
-    else
-      _ -> :fallback
+  # Only accept a complete output. Comparisons, other punctuation or
+  # whitespace control return to the full grammar before evaluation.
+  defp output(" " <> text, source), do: output(text, source)
+
+  defp output(<<c, _::binary>> = text, source) when c in [?', ?"] do
+    size = Solid.Lexer.quoted_size(text)
+
+    case text do
+      <<_, value::binary-size(^size), _, " ", rest::binary>> -> output_end(rest, source, value)
+      <<_, value::binary-size(^size), _, rest::binary>> -> output_end(rest, source, value)
+      _ -> nil
     end
   end
 
-  def output(tokens) do
-    case Object.parse(tokens) do
-      {:ok, object, _} -> entry(object)
-      _ -> :fallback
+  defp output(text, source) do
+    with {name, rest} when name not in ["first", "size"] <- identifier(text) do
+      case rest do
+        "." <> field ->
+          with {key, rest} <- identifier(field),
+               do: output_end(rest, source, {:get, name, [key]})
+
+        rest ->
+          unless Variable.literal?(name), do: output_end(rest, source, {:get, name, []})
+      end
     end
   end
 
-  defp scalar({:identifier, _, name}) when name not in ["first", "size"] do
-    if Variable.literal?(name), do: :unsupported, else: {:get, name, []}
+  defp output_end("}}" <> tail, _, value), do: {:out, value, tail}
+  defp output_end(_, :argument, _), do: nil
+  defp output_end("| " <> filter, source, value), do: output_filter(filter, source, value)
+  defp output_end("|" <> filter, source, value), do: output_filter(filter, source, value)
+  defp output_end(_, _, _), do: nil
+
+  # Match exported filter names without copying or hashing them. Try the
+  # longest prefix first (e.g. escape_once before escape), then require a
+  # complete delimiter. Unknown names still go to the normal dispatcher.
+  @simple_names for {{name, arity}, _} <- @filters, arity in [1, 2], uniq: true, do: name
+  for name <- Enum.sort_by(@simple_names, &byte_size/1, :desc) do
+    unary = Map.get(@filters, {name, 1})
+    binary = Map.get(@filters, {name, 2})
+
+    defp filter_name(<<unquote(name), rest::binary>>),
+      do: {unquote(Macro.escape(unary)), unquote(Macro.escape(binary)), rest}
   end
 
-  defp scalar({:string, _, value, _}), do: value
-  defp scalar({type, _, value}) when type in [:integer, :float], do: value
-  defp scalar(_), do: :unsupported
+  defp filter_name(_), do: nil
+
+  # Bound the amount of source scanned to locate each failed filter.
+  # Past this prefix, the full parser computes positions as it goes.
+  defp output_filter(text, source, _) when byte_size(source) - byte_size(text) > 4096, do: nil
+
+  defp output_filter(text, source, input) do
+    loc = {source, byte_size(source) - byte_size(text)}
+
+    case filter_name(text) do
+      {unary, _, "}}" <> tail} when not is_nil(unary) ->
+        {:out, {:call, unary, loc, input}, tail}
+
+      {unary, _, " }}" <> tail} when not is_nil(unary) ->
+        {:out, {:call, unary, loc, input}, tail}
+
+      {_, binary, ":" <> arg} when not is_nil(binary) ->
+        with {:out, value, tail} <- output(arg, :argument),
+             do: {:out, {:call, binary, loc, input, value}, tail}
+
+      _ ->
+        nil
+    end
+  end
+
+  defp identifier(text) do
+    size = Solid.Lexer.identifier_size(text)
+
+    case text do
+      <<name::binary-size(^size), " ", rest::binary>> when name != "contains" -> {name, rest}
+      <<name::binary-size(^size), rest::binary>> when name != "contains" -> {name, rest}
+      _ -> nil
+    end
+  end
 
   defp body(entries), do: :lists.map(&entry/1, entries)
   defp entry(%Text{text: text}), do: text

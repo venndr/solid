@@ -292,16 +292,13 @@ defmodule Solid.StandardFilter do
   @spec date(term, term) :: String.t()
   def date(date, format) when format in [nil, ""] or is_struct(format, Empty), do: date
 
-  def date(date, format) when is_map(date) and is_binary(format) do
-    plain = calendar_format?(format)
-
-    if not plain and date_width_too_large?(format),
-      do: raise(%Solid.ArgumentError{message: "internal"})
-
-    try do
-      Calendar.strftime(date, if(plain, do: format, else: expand_directives(format, date)))
-    rescue
-      _ -> ""
+  def date(date, format) when (is_map(date) or date in ["now", "today"]) and is_binary(format) do
+    if calendar_format?(format) do
+      date |> calendar_date() |> strftime(format)
+    else
+      if date_width_too_large?(format), do: raise(%Solid.ArgumentError{message: "internal"})
+      date = if is_map(date), do: date, else: NaiveDateTime.utc_now()
+      strftime_extended(date, format)
     end
   end
 
@@ -336,6 +333,35 @@ defmodule Solid.StandardFilter do
   end
 
   def date(date, _), do: date
+
+  # These formats have at most second precision. The UTC date and time
+  # are available directly from the VM without a Unix timestamp conversion.
+  defp calendar_date(date) when is_map(date), do: date
+
+  defp calendar_date(_) do
+    {{y, m, d}, {h, min, s}} = :erlang.universaltime()
+    %NaiveDateTime{year: y, month: m, day: d, hour: h, minute: min, second: s}
+  end
+
+  # A single numeric field needs no formatter options or directive parsing.
+  defp strftime(%{year: year}, "%Y") when year in 1000..9999, do: Integer.to_string(year)
+
+  for {field, format} <- [day: "%d", month: "%m", hour: "%H", minute: "%M", second: "%S"] do
+    defp strftime(%{unquote(field) => n}, unquote(format)) when n in 0..99,
+      do: <<?0 + div(n, 10), ?0 + rem(n, 10)>>
+  end
+
+  defp strftime(date, format) do
+    Calendar.strftime(date, format)
+  rescue
+    _ -> ""
+  end
+
+  defp strftime_extended(date, format) do
+    Calendar.strftime(date, expand_directives(format, date))
+  rescue
+    _ -> ""
+  end
 
   # Ordinary strftime directives have neither a width nor a Liquid
   # extension. Skip both regular expressions for those formats. Route

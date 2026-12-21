@@ -342,8 +342,6 @@ defmodule Solid do
   end
 
   def render_template(%Template{} = template, data, options, render_mode) do
-    tags = Map.get(template, :tags, Solid.Tag.default_tags())
-
     options =
       case Map.get(template, :parser) do
         nil -> options
@@ -352,37 +350,15 @@ defmodule Solid do
 
     {matcher, options} = render_options(options)
 
-    context =
-      case data do
-        %Context{} ->
-          %{
-            data
-            | matcher_module: matcher,
-              matcher_options: options,
-              tags: tags,
-              partials: nil,
-              render_mode: render_mode
-          }
-
-        _ ->
-          %Context{
-            counter_vars: data,
-            render_mode: render_mode,
-            matcher_module: matcher,
-            matcher_options: options,
-            tags: tags
-          }
-      end
-
-    {entries, context} = RenderPlan.select(template, context, options)
-    {result, context} = Renderer.render(entries, context, options)
-
+    {entries, context} = RenderPlan.start(template, data, matcher, options, render_mode)
+    {result, context} = Renderer.render_root(entries, context, options)
     process_result(result, context, options)
   catch
     {exp, result, context} when exp in [:break_exp, :continue_exp] ->
       process_result(result, context, options)
   end
 
+  @compile {:inline, render_options: 1, default_filters: 1, process_result: 3}
   # Resolve the caller's options once, including for any nested partials.
   defp render_options([]), do: {Solid.Matcher, default_filters([])}
   defp render_options([{:file_system, _}] = opts), do: {Solid.Matcher, default_filters(opts)}
