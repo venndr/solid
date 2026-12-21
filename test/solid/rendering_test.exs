@@ -1,0 +1,244 @@
+defmodule Solid.RenderingTest do
+  use ExUnit.Case, async: true
+  import Solid.Sigil
+
+  alias Solid.Parser.Loc
+
+  defmodule Override do
+    def upcase(input), do: "override(#{input})"
+    def match(_, ["name"]), do: {:ok, "replaced"}
+    def match(data, keys), do: Solid.Matcher.match(data, keys)
+  end
+
+  defmodule AdditionalFilters do
+    def decorate(input), do: "[#{input}]"
+  end
+
+  defmodule PartialFiles do
+    @behaviour Solid.FileSystem
+
+    @impl true
+    def read_template_file("card", agent) do
+      Agent.get_and_update(agent, fn [source | rest] -> {{:ok, source}, rest} end)
+    end
+  end
+
+  defmodule Profile do
+    defstruct [:name]
+
+    defimpl Solid.Matcher do
+      def match(profile, []) do
+        send(self(), :whole_profile)
+        {:ok, profile.name}
+      end
+
+      def match(profile, ["name"]) do
+        send(self(), :profile_name)
+        {:ok, profile.name}
+      end
+    end
+  end
+
+  test "a parsed template respects the data and options of each render" do
+    template = ~LIQUID"Hello {{ name | upcase | append: '!' }}"
+    data = %{"name" => "José"}
+
+    assert ["Hello ", "JOSÉ!"] = Solid.render!(template, data)
+    assert ["Hello ", "REPLACED!"] = Solid.render!(template, data, matcher_module: Override)
+    assert ["Hello ", "override(José)!"] = Solid.render!(template, data, custom_filters: Override)
+
+    callback = fn
+      "append", [input, suffix] -> {:ok, suffix <> input}
+      _, _ -> :error
+    end
+
+    assert ["Hello ", "!JOSÉ"] = Solid.render!(template, data, custom_filters: callback)
+    assert ["Hello ", "NEW!"] = Solid.render!(template, %{"name" => "new"})
+    assert ["Hello ", "!"] = Solid.render!(template, %{})
+
+    assert {:error, [%Solid.UndefinedVariableError{variable: ["name"]}], ["Hello ", "!"]} =
+             Solid.render(template, %{}, strict_variables: true)
+  end
+
+  test "whole values and dotted paths dispatch to a struct matcher once each" do
+    template = Solid.parse!("{% for u in users %}{{ u }} {{ u.name | upcase }}{% endfor %}")
+
+    assert [[["Ann", " ", "ANN"]]] =
+             Solid.render!(template, %{"users" => [%Profile{name: "Ann"}]})
+
+    assert_received :whole_profile
+    assert_received :profile_name
+    refute_received :whole_profile
+    refute_received :profile_name
+  end
+
+  test "a loop can mix built-in filters and filters supplied at render time" do
+    template = ~LIQUID"""
+    {%- for n in items -%}
+      {%- assign next = n | plus: 1 -%}
+      {%- if next > 2 -%}{{ next | decorate }}{%- else -%}skip{%- endif -%}
+    {%- endfor -%}
+    """
+
+    data = %{"items" => [1, 2, 3]}
+    opts = [custom_filters: AdditionalFilters]
+    assert IO.iodata_to_binary(Solid.render!(template, data, opts)) == "skip[3][4]"
+    assert IO.iodata_to_binary(Solid.render!(template, data)) == "skip34"
+  end
+
+  test "each render tag reads the latest partial and binds its own arguments" do
+    files = start_supervised!({Agent, fn -> ["a{{ x }}", "b{{ x }}", "b{{ x }}"] end})
+    template = Solid.parse!("{% for i in xs %}{% render 'card', x: i %}{% endfor %}")
+    opts = [file_system: {PartialFiles, files}]
+
+    assert template |> Solid.render!(%{"xs" => [1, 2, 3]}, opts) |> IO.iodata_to_binary() ==
+             "a1b2b3"
+
+    assert Agent.get(files, & &1) == []
+  end
+
+  test "include reads the current source for each iteration and each new render" do
+    prepared = Solid.FileSystem.prepare(%{"card" => "b{{ x }}"})
+    sources = ["a{{ x }}", "a{{ x }}", prepared["card"], "c{{ x }}", "a{{ x }}", ""]
+    files = start_supervised!({Agent, fn -> sources end})
+    template = Solid.parse!("{% for i in xs %}{% include 'card', x: i %}{% endfor %}")
+    opts = [file_system: {PartialFiles, files}]
+
+    assert IO.iodata_to_binary(Solid.render!(template, %{"xs" => [1, 2, 3]}, opts)) == "a1a2b3"
+    assert IO.iodata_to_binary(Solid.render!(template, %{"xs" => [4, 5, 6]}, opts)) == "c4a5"
+    assert Agent.get(files, & &1) == []
+  end
+
+  test "prepared files keep matcher, filter override and strict mode decisions at render time" do
+    template = Solid.parse!("{% include 'card' %}")
+    prepared = Solid.FileSystem.prepare(%{"card" => "{{ name | upcase }}"})
+    files = start_supervised!({Agent, fn -> List.duplicate(prepared["card"], 4) end})
+    opts = [file_system: {PartialFiles, files}]
+    data = %{"name" => "Pat"}
+
+    assert [[["PAT"]]] = Solid.render!(template, data, opts)
+    assert [[["REPLACED"]]] = Solid.render!(template, data, [matcher_module: Override] ++ opts)
+
+    assert [[["override(Pat)"]]] =
+             Solid.render!(template, data, [custom_filters: Override] ++ opts)
+
+    assert {:error, [%Solid.UndefinedVariableError{original_name: "name"}], [[[""]]]} =
+             Solid.render(template, %{}, [strict_variables: true] ++ opts)
+  end
+
+  test "missing fields and nil fall through to lower scopes while false shadows them" do
+    template = Solid.parse!("{% for x in items %}{{ x.a }}:{{ x.b }};{% endfor %}")
+
+    data = %{
+      "x" => %{"a" => "A", "b" => "B"},
+      "items" => [%{"a" => nil, "b" => false}, %{"b" => 0}]
+    }
+
+    assert [[["A", ":", "false", ";"], ["A", ":", "0", ";"]]] = Solid.render!(template, data)
+
+    assert [[["A", ":", "B", ";"], ["A", ":", "B", ";"]]] =
+             Solid.render!(template, data, scopes: [:counter_vars, :iteration_vars])
+  end
+
+  test "iteration scope includes loop metadata for virtual and indirect accesses" do
+    template =
+      Solid.parse!("{% for i in items %}{{ size }}:{{ [key].index }}:{{ i }};{% endfor %}")
+
+    assert IO.iodata_to_binary(Solid.render!(template, %{"items" => ~w(a b), "key" => "forloop"})) ==
+             "2:1:a;2:2:b;"
+  end
+
+  test "duplicate when matches render each body in order" do
+    template =
+      Solid.parse!("""
+      {%- case x -%}
+        {%- when 'a', 'a' -%}a{{ x }}
+        {%- when 'a' -%}x
+        {%- else -%}else
+      {%- endcase -%}
+      """)
+
+    assert [["a", "a", "a", "a", "x"]] = Solid.render!(template, %{"x" => "a"})
+    assert [["else"]] = Solid.render!(template, %{"x" => "b"})
+  end
+
+  test "logical operators evaluate the right-hand side even if the left decides the result" do
+    template = Solid.parse!("{% if true or missing %}yes{% endif %}")
+
+    assert {:error, [%Solid.UndefinedVariableError{original_name: "missing"}], [["yes"]]} =
+             Solid.render(template, %{}, strict_variables: true)
+
+    template = Solid.parse!("{% if false and 'a' < 1 %}yes{% else %}no{% endif %}")
+
+    assert {:ok, _, [%Solid.ArgumentError{message: "comparison of String with 1 failed"}]} =
+             Solid.render(template, %{})
+  end
+
+  test "filter failures on malformed text and iodata agree with the unprepared tree" do
+    malformed = "👩🏼‍💻" <> <<255, 16, 63, 81, 11, 28, 110>>
+
+    for {filters, value} <- [
+          {["capitalize", "size", "slice: 0, 100", "slice: 100, 1"], malformed},
+          {["base64_encode", "base64_url_safe_encode", "strip_newlines", "newline_to_br"], [nil]}
+        ],
+        filter <- filters,
+        opts <- [[], [strict_filters: true]] do
+      template = Solid.parse!("{{ v | #{filter} }}")
+      raw = %Solid.Template{parsed_template: template.parsed_template}
+      data = %{"v" => value}
+      assert Solid.render(template, data, opts) == Solid.render(raw, data, opts)
+    end
+  end
+
+  test "filter errors stop the pipeline and preserve positions, output shape and order" do
+    template = Solid.parse!("a{% assign n = 1 | modulo: 0 | plus: 3 %}{{n}}{% echo n %}b")
+    message = "Liquid error (line 1): divided by 0"
+
+    assert {:ok, ["a", [], ^message, [^message], "b"],
+            [%Solid.ArgumentError{message: "divided by 0", loc: %Loc{line: 1, column: 20}}]} =
+             Solid.render(template, %{})
+
+    template = Solid.parse!("A {{ x | url_encode | append: '!' }} B")
+    assert ["A ", "!", " B"] = Solid.render!(template, %{})
+
+    assert {:error, [%Solid.UndefinedFilterError{filter: "url_encode", loc: %Loc{column: 10}}],
+            ["A ", "", " B"]} = Solid.render(template, %{}, strict_filters: true)
+
+    assert {:ok, _, [%Solid.WrongFilterArityError{filter: :apply, arity: 1, expected_arity: 4}]} =
+             Solid.render(Solid.parse!("{{ name | apply }}"), %{"name" => "abc"})
+  end
+
+  test "an undefined Access function inside a built-in filter stays a Liquid error" do
+    template = Solid.parse!("{{ items | sum: 'price' | plus: 1 }}")
+    data = %{"items" => [~D[2020-06-11]]}
+
+    assert {:ok, [message], [%Solid.WrongFilterArityError{filter: :sum} = error]} =
+             Solid.render(template, data)
+
+    assert message == Exception.message(error)
+    assert Solid.render(template, data) == Solid.render(%{template | plan: nil}, data)
+  end
+
+  test "a cached template and a template built directly from the parse tree agree" do
+    template =
+      Solid.parse!("""
+      {% assign counter = 0 %}
+      {% for p in items %}
+        {% assign counter = counter | plus: 1 %}
+        {% if p.skip %}before{% continue %}after{% endif %}
+        {{ p.name | capitalize }} {{ counter }}
+        {% if forloop.index >= 3 %}{% break %}{% endif %}
+      {% else %}empty{% endfor %}
+      {{ counter }}
+      """)
+
+    cached = template |> :erlang.term_to_binary() |> :erlang.binary_to_term()
+    original = %Solid.Template{parsed_template: template.parsed_template}
+    items = [%{"skip" => true}, %{"name" => "bob"}, %{"name" => "张三"}, %{"name" => "hidden"}]
+
+    for data <- [%{}, %{"items" => items}, %{"items" => []}],
+        opts <- [[], [strict_variables: true]] do
+      assert Solid.render(cached, data, opts) == Solid.render(original, data, opts)
+    end
+  end
+end

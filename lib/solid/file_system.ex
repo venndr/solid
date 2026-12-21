@@ -1,6 +1,6 @@
 defmodule Solid.FileSystem do
   @moduledoc """
-  A file system is a way to let your templates retrieve other templates for use with the include tag.
+  A file system retrieves partials for the `render` and `include` tags.
 
   You can implement a module that retrieve templates from the database, from the file system using a different path structure, you can provide them as hard-coded inline strings, or any manner that you see fit.
 
@@ -10,21 +10,45 @@ defmodule Solid.FileSystem do
 
   ```elixir
   file_system = Solid.LocalFileSystem.new(template_path)
-  text = Solid.render(template, file_system: {Solid.LocalFileSystem, file_system})
+  text = Solid.render!(template, %{}, file_system: {Solid.LocalFileSystem, file_system})
   ```
 
   This will render the template with a LocalFileSystem implementation rooted at 'template_path'.
   """
 
-  # Called by Solid to retrieve a template file
+  defmodule Prepared do
+    @moduledoc false
+    @enforce_keys [:source, :parsed, :result]
+    defstruct [:source, :parsed, :result]
+  end
+
+  @opaque prepared :: %Prepared{source: binary(), parsed: term(), result: term()}
+
   @callback read_template_file(binary(), options :: any()) ::
-              {:ok, String.t()} | {:error, Exception.t()}
+              {:ok, String.t() | prepared()} | {:error, Exception.t()}
+
+  @doc """
+  Prepare a map of partial sources once for an in-memory file system.
+
+  Use the result in place of the source map. The file system still looks up
+  each requested name and returns `{:ok, value}`. Solid evaluates the current
+  data on every render and reports syntax errors when the partial is used.
+  """
+  @spec prepare(%{binary() => binary()}) :: %{binary() => prepared()}
+  def prepare(templates) do
+    Map.new(templates, fn {name, source} ->
+      parsed = Solid.parse(source)
+      result = with {:ok, template} <- parsed, do: {:ok, Solid.RenderPlan.partial(template)}
+      {name, %Prepared{source: source, parsed: parsed, result: result}}
+    end)
+  end
 
   defmodule Error do
     @type t :: %__MODULE__{}
     defexception [:reason, :loc]
 
-    def message(reason), do: reason
+    @impl true
+    def message(%__MODULE__{reason: reason}), do: reason
   end
 end
 
@@ -82,16 +106,22 @@ defmodule Solid.LocalFileSystem do
   @impl true
   def read_template_file(template_path, file_system) do
     with {:ok, full_path} <- full_path(template_path, file_system) do
-      if File.exists?(full_path) do
-        {:ok, File.read!(full_path)}
-      else
-        {:error, %Solid.FileSystem.Error{reason: "No such template '#{template_path}'"}}
+      case File.read(full_path) do
+        {:ok, _} = success ->
+          success
+
+        {:error, reason} ->
+          if File.exists?(full_path) do
+            raise File.Error, reason: reason, action: "read file", path: full_path
+          else
+            {:error, %Solid.FileSystem.Error{reason: "No such template '#{template_path}'"}}
+          end
       end
     end
   end
 
   defp full_path(template_path, file_system) do
-    if String.match?(template_path, Regex.compile!("^[^./][a-zA-Z0-9_/-]+$")) do
+    if String.match?(template_path, ~r{^[^./][a-zA-Z0-9_/-]+$}) do
       template_name = String.replace(file_system.pattern, "%s", Path.basename(template_path))
 
       full_path =

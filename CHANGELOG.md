@@ -1,5 +1,12 @@
 # Unreleased
 
+## Features
+
+* Support the legacy `include` tag with dynamic partial names, named arguments,
+  `with` and `for` bindings, and access to the caller's variables
+* Add `Solid.FileSystem.prepare/1` for in-memory file systems that reuse
+  partials across renders
+
 ## Bug fixes
 
 * Only ASCII whitespace counts as `blank`, matching Ruby Liquid's `/\A\s*\z/` check.
@@ -9,6 +16,11 @@
 
 ## Performance
 
+* Reuse parsed partials within a render and avoid copying the caller's
+  variables for read-only includes. Each invocation still reads the file system.
+* Prepare lookups, built-in filters and simple loops when parsing a template
+  to reduce repeated work and allocations during rendering
+* Speed up string filters on ASCII text while preserving Unicode grapheme boundaries
 * Optimise lexing further: tag names, identifiers, numbers and strings are now sliced
   out of the input with `binary_part/3` instead of accumulating and reversing a byte
   buffer for every token

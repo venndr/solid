@@ -128,9 +128,78 @@ If there are any missing variables/filters and `strict_variables: true` or `stri
 `Solid.render!/3` raises if `strict_variables: true` is passed and there are missing variables.
 `Solid.render!/3` raises if `strict_filters: true` is passed and there are missing filters.
 
+## Partials
+
+Use `render` for new templates. It renders a partial with the variables you
+pass to it. Solid also supports the deprecated `include` tag for templates
+that need access to the caller's data, assignments and loop variables.
+Both tags use the configured `Solid.FileSystem`.
+
+```liquid
+{% render 'card', product: items[0] %}
+{% include 'header' %}
+{% include snippet_name, label: 'New' with items[0] as product %}
+{% include 'card' for items as product %}
+```
+
+`include` accepts a quoted name or a variable. A `with` binding passes one
+value and a `for` binding renders once per list item. Without `as`, the
+binding uses the last component of the template name. If you implement
+a custom file system, validate dynamic names before reading a partial.
+
+Inside an include, loop variables take precedence over assignments, then
+explicit arguments, then the original input. Use `parent.key` to read the
+caller's input even when `key` is shadowed. Assignments made inside the
+partial stay local. To disable `include`, remove it from `Solid.Tag.default_tags/0`
+and pass the resulting map as the `:tags` option to `Solid.parse/2`.
+
+### In-memory partials
+
+To avoid file reads during rendering, load the sources into a map once.
+If the same templates serve many requests, call `Solid.FileSystem.prepare/1`
+when you build the map. Both `include` and `render` can use it.
+
+```elixir
+defmodule MemoryFileSystem do
+  @behaviour Solid.FileSystem
+
+  @impl true
+  def read_template_file(name, templates) do
+    name = if String.ends_with?(name, ".liquid"), do: name, else: name <> ".liquid"
+
+    case Map.fetch(templates, name) do
+      {:ok, value} -> {:ok, value}
+      :error -> {:error, %Solid.FileSystem.Error{reason: "No such template '#{name}'"}}
+    end
+  end
+end
+
+sources = %{"header.liquid" => "<h1>{{ title }}</h1>"}
+templates = Solid.FileSystem.prepare(sources)
+page = Solid.parse!("{% include 'header' %}")
+opts = [file_system: {MemoryFileSystem, templates}]
+Solid.render!(page, %{"title" => "Welcome"}, opts) |> IO.iodata_to_binary()
+# => "<h1>Welcome</h1>"
+```
+
+The prepared map holds the source and its parse result. Each render still
+uses the current data. Rebuild the map when the templates change. Solid
+reports syntax errors when a partial is used and parses the original source
+if the caller uses different tags or enables filters in conditions.
+
+You can also pass `sources` directly if you use the templates only once.
+
 ## Caching
 
-In order to cache `render`-ed templates, you can write your own cache adapter. It should implement behaviour `Solid.Caching`. By default it uses `Solid.Caching.NoCache` trivial adapter.
+Both tags call `read_template_file/2` on every invocation. With default
+settings, Solid can reuse the parse result of identical sources within one
+render, including repeated calls in a loop. It retains up to 32 sources
+and clears them at the end of the render. Set
+`cache_module: Solid.Caching.NoCache` to skip this reuse for source strings.
+
+To share parsed templates across renders with an external cache, supply an
+adapter implementing `Solid.Caching`. Solid looks up each source in that
+cache even when the file system returns a prepared value.
 
 If you want to use for example [Cachex](https://github.com/whitfin/cachex) for that such implemention would look like:
 
@@ -158,7 +227,7 @@ end
 
 ```
 
-And then pass it as an option to render `cache_module: CachexCache`. Now while using `{% render 'etc' %}` this custom cache will be used
+Pass `cache_module: CachexCache` to `Solid.render/3` to use the adapter.
 
 ## Using structs in context
 

@@ -4,25 +4,36 @@ defmodule Solid.StandardFilter do
   """
 
   alias Solid.Literal.{Blank, Empty}
+  alias Solid.StringHelper
 
   import Kernel, except: [abs: 1, ceil: 1, round: 1, floor: 1, apply: 2]
 
   @spec apply(String.t(), list(), Solid.Parser.Loc.t(), keyword()) ::
           {:ok, any()} | {:error, Exception.t(), any()} | {:error, Exception.t()}
   def apply(filter, args, loc, opts) do
-    custom_module_or_callback =
-      opts[:custom_filters] || Application.get_env(:solid, :custom_filters, __MODULE__)
+    custom = opts[:custom_filters] || Application.get_env(:solid, :custom_filters, __MODULE__)
 
-    strict_filters = Keyword.get(opts, :strict_filters, false)
-
-    with :error <- apply_filter(custom_module_or_callback, filter, args, loc),
+    with :error <- apply_custom(custom, filter, args, loc),
          :error <- apply_filter(__MODULE__, filter, args, loc) do
-      if strict_filters do
+      if Keyword.get(opts, :strict_filters, false) do
         {:error, %Solid.UndefinedFilterError{loc: loc, filter: filter}, List.first(args)}
       else
         {:ok, List.first(args)}
       end
     end
+  end
+
+  defp apply_custom(__MODULE__, _, _, _), do: :error
+  defp apply_custom(custom, filter, args, loc), do: apply_filter(custom, filter, args, loc)
+
+  # Direct calls must report UndefinedFunctionError the same way as dynamic
+  # dispatch, including when a filter calls an unsupported Access function.
+  @doc false
+  def undefined_call_error(fun, loc) do
+    {:name, name} = Function.info(fun, :name)
+    {:arity, arity} = Function.info(fun, :arity)
+    {:error, error} = find_correct_function(__MODULE__, name, arity, loc)
+    error
   end
 
   defp find_correct_function(module, fn_name, arity, loc) when is_atom(module) do
@@ -49,8 +60,13 @@ defmodule Solid.StandardFilter do
     if is_function(mod_or_callback, 2) do
       mod_or_callback.(func, args)
     else
-      func = existing_function!(mod_or_callback, func)
-      {:ok, Kernel.apply(mod_or_callback, func, args)}
+      name = existing_function!(mod_or_callback, func)
+
+      if function_exported?(mod_or_callback, name, length(args)) do
+        {:ok, Kernel.apply(mod_or_callback, name, args)}
+      else
+        find_correct_function(mod_or_callback, name, length(args), loc)
+      end
     end
   rescue
     # Unknown function name atom or unknown function -> fallback
@@ -107,6 +123,7 @@ defmodule Solid.StandardFilter do
   "www.example.com/index.html"
   """
   @spec append(any, any) :: String.t()
+  def append(input, string) when is_binary(input) and is_binary(string), do: input <> string
   def append(input, string), do: to_str(input) <> to_str(string)
 
   @doc """
@@ -176,7 +193,7 @@ defmodule Solid.StandardFilter do
   "1"
   """
   @spec capitalize(any) :: String.t()
-  def capitalize(input), do: to_str(input) |> String.capitalize()
+  def capitalize(input), do: StringHelper.capitalize(to_str(input))
 
   @doc """
   Rounds the input up to the nearest whole number. Liquid tries to convert the input to a number before the filter is applied.
@@ -189,12 +206,7 @@ defmodule Solid.StandardFilter do
   21
   """
   @spec ceil(term) :: integer
-  def ceil(input) do
-    input
-    |> to_decimal()
-    |> Decimal.round(0, :ceiling)
-    |> Decimal.to_integer()
-  end
+  def ceil(input), do: round_to_integer(input, :ceiling)
 
   @doc """
   Converts a `DateTime`/`NaiveDateTime` struct into another date format.
@@ -274,14 +286,19 @@ defmodule Solid.StandardFilter do
 
   @empty_values [nil, false, [], "", %{}, %Empty{}, %Blank{}]
 
-  @spec default(any, any, map) :: any
-  def default(input, value \\ "", opts \\ %{}) do
-    allow_false = opts["allow_false"] || false
+  @spec default(any) :: any
+  def default(input), do: default(input, "")
 
-    case {input, value, allow_false} do
-      {false, _, true} -> false
-      {input, _, _} when input in @empty_values -> value
-      _ -> input
+  @spec default(any, any) :: any
+  def default(input, value) when input in @empty_values, do: value
+  def default(input, _value), do: input
+
+  @spec default(any, any, map) :: any
+  def default(input, value, opts) do
+    if opts["allow_false"] === true and input === false do
+      false
+    else
+      default(input, value)
     end
   end
 
@@ -327,7 +344,7 @@ defmodule Solid.StandardFilter do
   ""
   """
   @spec upcase(any) :: String.t()
-  def upcase(input), do: input |> to_str() |> String.upcase()
+  def upcase(input), do: StringHelper.upcase(to_str(input))
 
   @doc """
   Makes each character in a string lowercase.
@@ -343,7 +360,7 @@ defmodule Solid.StandardFilter do
   ""
   """
   @spec downcase(any) :: String.t()
-  def downcase(input), do: input |> to_str() |> String.downcase()
+  def downcase(input), do: StringHelper.downcase(to_str(input))
 
   @doc """
   Returns the first item of an array.
@@ -381,11 +398,18 @@ defmodule Solid.StandardFilter do
   3
   """
   @spec floor(term) :: integer
-  def floor(input) do
-    input
-    |> to_decimal
-    |> Decimal.round(0, :floor)
-    |> Decimal.to_integer()
+  def floor(input), do: round_to_integer(input, :floor)
+
+  # Decimal.round/3 can also round an integer if it exceeds the active precision.
+  @integer_limit Integer.pow(10, %Decimal.Context{}.precision)
+
+  defp round_to_integer(input, mode) do
+    if is_integer(input) and Kernel.abs(input) < @integer_limit and
+         Decimal.Context.get() == %Decimal.Context{} do
+      input
+    else
+      input |> to_decimal() |> Decimal.round(0, mode) |> Decimal.to_integer()
+    end
   end
 
   @doc """
@@ -548,6 +572,10 @@ defmodule Solid.StandardFilter do
   2
   """
   @spec modulo(term, term) :: number
+  def modulo(dividend, divisor)
+      when is_integer(dividend) and is_integer(divisor) and divisor != 0,
+      do: Integer.mod(dividend, divisor)
+
   def modulo(dividend, divisor) do
     if Decimal.equal?(Decimal.new(0), to_decimal(divisor)) do
       raise %Solid.ArgumentError{message: "divided by 0"}
@@ -710,6 +738,7 @@ defmodule Solid.StandardFilter do
     String.replace(to_str(input), to_str(string), to_str(replacement))
   end
 
+  defp to_str(input) when is_binary(input), do: input
   defp to_str(%Empty{}), do: ""
   defp to_str(%Blank{}), do: ""
 
@@ -902,14 +931,10 @@ defmodule Solid.StandardFilter do
   5
   """
   @spec size(term) :: non_neg_integer
-  def size(input) when is_binary(input), do: String.length(input)
-
+  def size(input) when is_binary(input), do: StringHelper.grapheme_length(input)
+  def size(input) when is_list(input), do: length(input)
+  def size(input) when is_map(input) and not is_struct(input), do: map_size(input)
   def size(range) when is_struct(range, Range), do: Enum.count(range)
-
-  def size(input) when (not is_struct(input) and is_map(input)) or is_list(input) do
-    Enum.count(input)
-  end
-
   def size(_), do: 0
 
   @doc """
@@ -948,9 +973,7 @@ defmodule Solid.StandardFilter do
     if is_list(input) do
       Enum.slice(input, offset, length)
     else
-      input
-      |> to_str()
-      |> String.slice(offset, length)
+      StringHelper.slice(to_str(input), offset, length)
     end
   end
 
@@ -1032,6 +1055,10 @@ defmodule Solid.StandardFilter do
   end
 
   # Integers are operated on directly so big integers keep their precision
+  defp apply_operation(input, operand, integer_fun, _decimal_fun)
+       when is_integer(input) and is_integer(operand),
+       do: integer_fun.(input, operand)
+
   defp apply_operation(input, operand, integer_fun, decimal_fun) do
     input_number = to_decimal(input)
     operand_number = to_decimal(operand)
@@ -1078,8 +1105,8 @@ defmodule Solid.StandardFilter do
     input = to_str(input)
     ellipsis = to_str(ellipsis)
 
-    if String.length(input) > length do
-      length = max(0, length - String.length(ellipsis))
+    if StringHelper.grapheme_length(input) > length do
+      length = max(0, length - StringHelper.grapheme_length(ellipsis))
       slice(input, 0, length) <> ellipsis
     else
       input
@@ -1158,9 +1185,7 @@ defmodule Solid.StandardFilter do
   """
   @spec strip_newlines(iodata()) :: String.t()
   def strip_newlines(iodata) do
-    binary = IO.iodata_to_binary(iodata)
-    pattern = :binary.compile_pattern(["\r\n", "\n"])
-    String.replace(binary, pattern, "")
+    replace_newlines(IO.iodata_to_binary(iodata), "")
   end
 
   @doc """
@@ -1175,9 +1200,20 @@ defmodule Solid.StandardFilter do
   """
   @spec newline_to_br(iodata()) :: String.t()
   def newline_to_br(iodata) do
-    binary = IO.iodata_to_binary(iodata)
-    pattern = :binary.compile_pattern(["\r\n", "\n"])
-    String.replace(binary, pattern, "<br />\n")
+    replace_newlines(IO.iodata_to_binary(iodata), "<br />\n")
+  end
+
+  defp replace_newlines(input, replacement) do
+    cond do
+      :binary.match(input, "\n") == :nomatch ->
+        input
+
+      :binary.match(input, "\r") == :nomatch ->
+        :binary.replace(input, "\n", replacement, [:global])
+
+      true ->
+        :binary.replace(input, ["\r\n", "\n"], replacement, [:global])
+    end
   end
 
   @doc """

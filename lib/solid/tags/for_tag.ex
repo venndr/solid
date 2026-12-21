@@ -96,14 +96,39 @@ defmodule Solid.Tags.ForTag do
   defp drop_comma(tokens), do: tokens
 
   defimpl Solid.Renderable do
-    def render(tag, context, options) do
-      for_name = "#{tag.variable.identifier}-#{tag.enumerable}"
+    # Resolve fixed endpoints at parse time but never expand a range then.
+    def render(%{enumerable: {:range, name, first, last}} = tag, context, options) do
+      count = max(0, last - first + 1)
+      context = %{context | registers: Map.put(context.registers, name, count + 1)}
 
-      with {:ok, enumerable, context} <- enumerable(tag.enumerable, context, options),
-           {:ok, enumerable, context} <-
-             apply_parameters(enumerable, tag, for_name, context, options) do
-        do_for(enumerable, tag, for_name, context, options)
-      else
+      values =
+        cond do
+          count == 0 -> []
+          match?({:once, _}, tag.body) -> [first]
+          match?({:repeat, _}, tag.body) -> first..last
+          tag.reversed -> :lists.seq(last, first, -1)
+          true -> :lists.seq(first, last)
+        end
+
+      do_for(values, tag, name, context, options)
+    end
+
+    def render(%{enumerable: {:variable, name, lookup}} = tag, context, options) do
+      value = Solid.Renderer.lookup_variable(lookup, context)
+      render_values(value, tag, name, context, options)
+    end
+
+    def render(tag, context, options) do
+      name = "#{tag.variable.identifier}-#{tag.enumerable}"
+      {:ok, value, context} = Argument.get(tag.enumerable, context, [], options)
+      render_values(value, tag, name, context, options)
+    end
+
+    defp render_values(value, tag, name, context, options) do
+      case apply_parameters(enumerable(value), tag, name, context, options) do
+        {:ok, values, context} ->
+          do_for(values, tag, name, context, options)
+
         {:error, message, context} ->
           exception = %Solid.ArgumentError{loc: tag.loc, message: message}
           context = Solid.Context.put_errors(context, exception)
@@ -113,80 +138,64 @@ defmodule Solid.Tags.ForTag do
 
     defp do_for([], tag, _for_name, context, _options), do: {tag.else_body, context}
 
-    defp do_for(
-           enumerable,
-           %Solid.Tags.ForTag{variable: variable} = tag,
-           for_name,
-           context,
-           options
-         ) do
-      length = Enum.count(enumerable)
-      enumerable_key = variable.identifier
-      parent_forloop = context.iteration_vars["forloop"]
+    defp do_for(enumerable, tag, for_name, context, options) do
+      key = tag.variable.identifier
+      parent = Map.get(context.iteration_vars, "forloop")
 
-      try do
-        {result, context} =
-          enumerable
-          |> Enum.with_index(0)
-          |> Enum.reduce({[], context}, fn {v, index}, {acc_result, acc_context} ->
-            acc_context =
-              acc_context
-              |> set_enumerable_value(enumerable_key, v)
-              |> maybe_put_forloop_map(for_name, enumerable_key, index, length, parent_forloop)
+      {rows, context} =
+        case tag.body do
+          {:once, row} ->
+            {[row], context}
 
-            try do
-              {result, acc_context} = Solid.render(tag.body, acc_context, options)
-              {[result | acc_result], acc_context}
-            catch
-              {:break_exp, result, context} ->
-                throw({:result, [result | acc_result], context})
+          {:repeat, row} ->
+            {List.duplicate(row, Enum.count(enumerable)), context}
 
-              {:continue_exp, result, context} ->
-                {[result | acc_result], context}
-            end
-          end)
+          {:items, body} ->
+            Solid.Renderer.render_items(enumerable, key, body, context, options)
 
-        context = cleanup_context(context, enumerable_key, parent_forloop)
+          body ->
+            loop = {key, length(enumerable), parent, for_name}
+            {rows, context} = render_rows(enumerable, 0, loop, body, context, options, [])
+            {:lists.reverse(rows), context}
+        end
 
-        {Enum.reverse(result), context}
-      catch
-        {:result, result, context} ->
-          context = cleanup_context(context, enumerable_key, parent_forloop)
+      iteration_vars = Map.delete(context.iteration_vars, key)
 
-          {Enum.reverse(result), context}
+      iteration_vars =
+        if key != "forloop" and parent != nil do
+          Map.put(iteration_vars, "forloop", parent)
+        else
+          Map.delete(iteration_vars, "forloop")
+        end
+
+      {rows, %{context | iteration_vars: iteration_vars}}
+    end
+
+    defp render_rows([], _index, _loop, _body, context, _options, acc), do: {acc, context}
+
+    defp render_rows([value | rest], index, loop, body, context, options, acc) do
+      {key, length, parent, for_name} = loop
+      vars = Map.put(context.iteration_vars, key, value)
+
+      vars =
+        if key == "forloop" do
+          vars
+        else
+          Map.put(vars, "forloop", build_forloop_map(index, length, parent, for_name))
+        end
+
+      result =
+        try do
+          Solid.render(body, %{context | iteration_vars: vars}, options)
+        catch
+          {:break_exp, row, context} -> {:break, row, context}
+          {:continue_exp, row, context} -> {row, context}
+        end
+
+      case result do
+        {:break, row, context} -> {[row | acc], context}
+        {row, context} -> render_rows(rest, index + 1, loop, body, context, options, [row | acc])
       end
-    end
-
-    defp cleanup_context(context, enumerable_key, parent_forloop) do
-      context = %{
-        context
-        | iteration_vars: Map.delete(context.iteration_vars, enumerable_key)
-      }
-
-      if enumerable_key != "forloop" and parent_forloop != nil do
-        %{
-          context
-          | iteration_vars: Map.put(context.iteration_vars, "forloop", parent_forloop)
-        }
-      else
-        %{context | iteration_vars: Map.delete(context.iteration_vars, "forloop")}
-      end
-    end
-
-    defp set_enumerable_value(acc_context, key, value) do
-      iteration_vars = Map.put(acc_context.iteration_vars, key, value)
-      %{acc_context | iteration_vars: iteration_vars}
-    end
-
-    defp maybe_put_forloop_map(acc_context, for_name, key, index, length, parent_forloop)
-         when key != "forloop" do
-      map = build_forloop_map(index, length, parent_forloop, for_name)
-      iteration_vars = Map.put(acc_context.iteration_vars, "forloop", map)
-      %{acc_context | iteration_vars: iteration_vars}
-    end
-
-    defp maybe_put_forloop_map(acc_context, _for_name, _key, _index, _length, _parent_forloop) do
-      acc_context
     end
 
     defp build_forloop_map(index, length, parentloop, forloop_name) do
@@ -203,24 +212,18 @@ defmodule Solid.Tags.ForTag do
       }
     end
 
-    defp enumerable(enumerable, context, options) do
-      {:ok, enumerable, context} = Argument.get(enumerable, context, [], options)
-      enumerable = enumerable || []
+    defp enumerable(value) when is_list(value) or (is_map(value) and not is_struct(value)),
+      do: value
 
-      case enumerable do
-        enumerable
-        when is_list(enumerable) or (is_map(enumerable) and not is_struct(enumerable)) ->
-          {:ok, enumerable, context}
+    defp enumerable(%Range{first: first, last: last}) when first <= last, do: first..last
+    defp enumerable(%Range{}), do: []
+    defp enumerable(value) when value in [nil, false], do: []
+    defp enumerable(value), do: [value]
 
-        %Range{first: first, last: last} when first <= last ->
-          {:ok, first..last, context}
-
-        %Range{} ->
-          {:ok, [], context}
-
-        other ->
-          {:ok, [other], context}
-      end
+    defp apply_parameters(enumerable, %{parameters: params} = tag, for_name, context, _options)
+         when is_list(enumerable) and map_size(params) == 0 do
+      registers = Map.put(context.registers, for_name, length(enumerable) + 1)
+      {:ok, apply_reversed(enumerable, tag), %{context | registers: registers}}
     end
 
     defp apply_parameters(enumerable, tag, for_name, context, options) do

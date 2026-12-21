@@ -124,11 +124,6 @@ defmodule Solid.Tags.TablerowTag do
       end
     end
 
-    defp set_enumerable_value(acc_context, key, value) do
-      iteration_vars = Map.put(acc_context.iteration_vars, key, value)
-      %{acc_context | iteration_vars: iteration_vars}
-    end
-
     defp render_table_row([], _length, _tag, context, _options), do: {"", context}
 
     defp render_table_row(enumerable, length, tag, context, options) do
@@ -151,9 +146,7 @@ defmodule Solid.Tags.TablerowTag do
                 index = row * cols + col - cols
 
                 context =
-                  context
-                  |> set_enumerable_value(enumerable_key, item)
-                  |> put_tablerowloop(col, row, cols, index, length)
+                  put_iter_vars(context, enumerable_key, item, col, row, cols, index, length)
 
                 try do
                   {content, context} = Solid.render(tag.body, context, options)
@@ -186,13 +179,22 @@ defmodule Solid.Tags.TablerowTag do
     end
 
     defp cleanup_context(context, enumerable_key) do
-      iteration_vars = Map.drop(context.iteration_vars, [enumerable_key, "tablerowloop"])
+      iteration_vars =
+        context.iteration_vars
+        |> Map.delete(enumerable_key)
+        |> Map.delete("tablerowloop")
+
       %{context | iteration_vars: iteration_vars}
     end
 
-    defp put_tablerowloop(context, col, row, cols_max, index, length) do
+    defp put_iter_vars(context, key, item, col, row, cols_max, index, length) do
       tablerowloop = build_tablerowloop(col, row, cols_max, index, length)
-      iteration_vars = Map.put(context.iteration_vars, "tablerowloop", tablerowloop)
+
+      iteration_vars =
+        context.iteration_vars
+        |> Map.put(key, item)
+        |> Map.put("tablerowloop", tablerowloop)
+
       %{context | iteration_vars: iteration_vars}
     end
 
