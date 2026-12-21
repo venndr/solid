@@ -1,4 +1,4 @@
-defmodule Solid.ObjectTest do
+defmodule Solid.LegacyObjectTest do
   use ExUnit.Case, async: true
   import Solid.Object
   doctest Solid.Object

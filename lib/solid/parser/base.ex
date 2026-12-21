@@ -10,6 +10,10 @@ defmodule Solid.Parser.Base do
       opening_tag = Solid.Parser.BaseTag.opening_tag()
       object = parsec({Solid.Parser.Output, :object})
 
+      @excluded_tags Solid.Parser.Base.excluded(excluded_tags)
+      @doc false
+      def __solid_excluded__, do: @excluded_tags
+
       base_tags =
         [
           Solid.Tag.Break,
@@ -40,6 +44,18 @@ defmodule Solid.Parser.Base do
           end)
         end
 
+      # Only the custom grammar is consulted by the upstream parser. The
+      # full parsec below also supports callers using parse/1 directly.
+      if custom_tags do
+        custom =
+          case custom_tags do
+            [one] -> one
+            many -> choice(many)
+          end
+
+        defparsec(:__solid_tag__, custom, doc: false)
+      end
+
       # Existing MG applications often register their own include tag.
       # Keep their parser and rendering callbacks ahead of the bundled one.
       include =
@@ -65,7 +81,12 @@ defmodule Solid.Parser.Base do
         |> times(min: 1)
         |> post_traverse({Solid.Parser.Base, :text, []})
 
-      defcombinator(:liquid_entry, repeat(choice([object, tags, text])))
+      body = post_traverse(empty(), {Solid.Parser.Base, :body, []})
+
+      defcombinator(
+        :liquid_entry,
+        body |> repeat_while(choice([object, tags, text]), {Solid.Parser.Base, :standalone, []})
+      )
 
       defparsec(:parse, parsec(:liquid_entry) |> eos())
     end
@@ -81,5 +102,38 @@ defmodule Solid.Parser.Base do
 
     text = Solid.Parser.Output.prefix(text, rest)
     if text == "", do: {rest, [], context}, else: {rest, [text: [text]], context}
+  end
+
+  @doc false
+  def excluded(modules) do
+    Enum.flat_map(modules, fn
+      Solid.Tag.Counter -> ["increment", "decrement"]
+      Solid.Tag.If -> ["if", "unless"]
+      module -> [module |> Module.split() |> List.last() |> Macro.underscore()]
+    end)
+  end
+
+  # When a block is embedded, an error in the host grammar must stop the
+  # block. Trying the standalone grammar could enable a restricted tag.
+  @doc false
+  def standalone(_, %{solid: _} = state, _, _), do: {:halt, state}
+  def standalone(_, state, _, _), do: {:cont, state}
+
+  # Embedded block tags recurse through the same parser as the enclosing
+  # template, so upstream tags work inside legacy NimbleParsec blocks.
+  @doc false
+  def body(rest, [], %{solid: parent} = state, _, _) do
+    context = Solid.Parser.skip(parent, byte_size(parent.rest) - byte_size(rest))
+    {entries, rest} = collect(context, [])
+    {rest, entries, state}
+  end
+
+  def body(rest, [], state, _, _), do: {rest, [], state}
+
+  defp collect(context, acc) do
+    case Solid.Parser.parse_liquid_entry(context) do
+      {:ok, entries, next} -> collect(next, entries ++ acc)
+      _ -> {acc, context.rest}
+    end
   end
 end

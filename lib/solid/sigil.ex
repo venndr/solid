@@ -12,27 +12,45 @@ defmodule Solid.Sigil do
       ...> Hello, {{ name }}!
       ...> \"\"\"
       iex> Solid.render(template, %{"name" => "World"})
-      {:ok, "Hello, World!"}
-  """
+      {:ok, [["Hello, "], "World", ["!\n"]]}
 
-  # Import Solid to use parse! function
-  require Solid
+  An optional module attribute @liquid_tags can set which tags will be used while parsing.
+
+      defmodule MyModule do
+        import Solid.Sigil
+
+        @liquid_tags Solid.Tag.default_tags() |> Map.put("current_line", CustomTags.CurrentLine)
+
+        def template do
+          ~LIQUID"{% current_line %}"
+        end
+      end
+  """
 
   # Custom sigil for validating and compiling Liquid templates using Solid
   defmacro sigil_LIQUID({:<<>>, _meta, [string]}, _modifiers) do
     line = __CALLER__.line
     file = __CALLER__.file
 
+    tags =
+      if __CALLER__.module do
+        Module.get_attribute(__CALLER__.module, :liquid_tags)
+      end
+
+    opts = if tags, do: [tags: tags], else: []
+
     try do
       # Validate the template during compile time
-      parsed_template = Solid.parse!(string)
+      parsed_template = Solid.parse!(string, opts)
 
       # Return the parsed template
       Macro.escape(parsed_template)
     rescue
       e in Solid.TemplateError ->
+        # Grab just the first error
+        error = hd(e.errors)
         # Extract template line number (first element of the tuple)
-        template_line = elem(e.line, 0)
+        template_line = error.meta.line
         # Calculate actual line number in the file
         actual_line = line + template_line
 
@@ -56,7 +74,7 @@ defmodule Solid.Sigil do
 
         #{context_lines}
 
-        Error: #{e.reason}
+        Error: #{error.reason}
         """
 
         # Re-raise with better context

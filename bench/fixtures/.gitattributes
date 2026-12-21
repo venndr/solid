@@ -1,3 +1,0 @@
-# Whitespace in these templates and output snapshots is part of the test data.
-**/expected_result.txt whitespace=-blank-at-eol,-blank-at-eof
-**/*.liquid whitespace=-blank-at-eol

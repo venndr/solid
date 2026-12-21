@@ -1,236 +1,488 @@
 defmodule Solid.Renderer do
   @moduledoc false
 
-  alias Solid.{Context, Expression, Object, Tag}
+  alias Solid.{Argument, BinaryCondition, Context, Object, Renderable, StandardFilter, Text}
+  alias Solid.Tags.{BreakTag, ContinueTag, ForTag, IncludeTag, RenderTag}
 
-  def template(template, context, opts) do
-    render(Solid.RenderPlan.select(template, context, opts), context, opts)
-  catch
-    {exp, text, context} when exp in [:break_exp, :continue_exp] -> {text, context}
-  end
+  # MG text nodes are single-element lists. Objects remain scalar strings.
+  @compile {:inline, text: 2}
+  def text(value, :mg), do: [value]
+  def text(value, :liquid), do: value
 
-  # Raw trees, custom tag bodies and prepared instructions use the same
-  # accumulator. Keep assigns separate until a tag can observe the context.
-  def render(entries, context, opts) do
-    {output, vars, context} = run(entries, context.vars, context, opts, [])
+  # Static loop rows contain literal text and empty tag placeholders.
+  def static_row(row, :liquid), do: row
+
+  def static_row(row, :mg),
+    do: Enum.map(row, fn value -> if is_binary(value), do: [value], else: value end)
+
+  def to_binary(output, :liquid), do: IO.iodata_to_binary(output)
+  def to_binary(output, :mg), do: IO.chardata_to_string(output)
+
+  # Run prepared instructions and raw parse tree entries in the same pass.
+  # Keep assigns outside the context until a tag or caller can observe them.
+  @spec render(list(), Context.t(), keyword()) :: {iolist(), Context.t()}
+  def render(entries, context, options) do
+    {output, vars, context} = run(entries, context.vars, context, nil, options, [])
     {output, put_vars(context, vars)}
   end
 
-  def render_items(items, key, entries, context, opts) do
-    rows(items, key, entries, context.vars, context, opts, [])
-  end
-
-  defp rows([], _, _, vars, context, _, acc),
-    do: {:lists.reverse(acc), put_vars(context, vars)}
-
-  defp rows([item | rest], key, entries, vars, context, opts, acc) do
-    # A fully planned body cannot expose the context to a tag. Supply the
-    # binding directly to lookups instead of rebuilding two maps per row.
-    {row, vars, _} = run(entries, vars, {key, item, context}, opts, [])
-    rows(rest, key, entries, vars, context, opts, [row | acc])
-  end
+  # A for tag enters with the current assigns already in the context.
+  def lookup_variable(lookup, context), do: value(lookup, context.vars, context, nil)
 
   @compile {:inline, put_vars: 2}
   defp put_vars(%{vars: vars} = context, vars), do: context
   defp put_vars(context, vars), do: %{context | vars: vars}
 
-  defp run([], vars, context, _, []), do: {[], vars, context}
-  defp run([], vars, context, _, [_] = acc), do: {acc, vars, context}
-  defp run([], vars, context, _, acc), do: {:lists.reverse(acc), vars, context}
-
-  defp run([{:text, text} | rest], vars, context, opts, acc),
-    do: run(rest, vars, context, opts, [text | acc])
-
-  defp run([{:out, expr} | rest], vars, context, opts, acc) do
-    text = Object.stringify!(value(expr, vars, context, opts))
-    run(rest, vars, context, opts, [text | acc])
+  # A partial consisting only of output and branches can read directly from
+  # the caller's scopes. It cannot change assignments or control flow.
+  def render_include(entries, args, context, options) do
+    {text, _, context} = run(entries, args, context, :include, options, [])
+    {text, context}
   end
 
-  defp run([{:echo, expr} | rest], vars, context, opts, acc) do
-    text = value(expr, vars, context, opts)
-    run(rest, vars, context, opts, [[text] | acc])
-  end
-
-  defp run([{{:set, key}, expr} | rest], vars, context, opts, acc) do
-    item = value(expr, vars, context, opts)
-    run(rest, Map.put(vars, key, item), context, opts, [[] | acc])
-  end
-
-  defp run([{:counter, key, op, default} | rest], vars, context, opts, acc) do
-    current = Map.get(context.counter_vars, key) || default
-    context = %{context | counter_vars: Map.put(context.counter_vars, key, current + op)}
-    run(rest, vars, context, opts, [[to_string(current)] | acc])
-  end
-
-  defp run([{:cycle, cycle} | rest], vars, context, opts, acc) do
-    {context, text} = Context.run_cycle(context, cycle)
-    run(rest, vars, context, opts, [[text] | acc])
-  end
-
-  defp run([entry | rest], vars, context, opts, acc) do
-    {output, vars, context} =
-      try do
-        case entry do
-          {:branch, _, _, _, _} ->
-            branch(entry, vars, context, opts)
-
-          {:case, arg, choices, default} ->
-            key = value(arg, vars, context, opts)
-            block(Map.get(choices, key, default), vars, context, opts)
-
-          {:loop, key, source, params, body, default} ->
-            items = value(source, vars, context, opts) || []
-
-            {rendered, context} =
-              Tag.For.render_values(
-                key,
-                items,
-                params,
-                body,
-                default,
-                put_vars(context, vars),
-                opts
-              )
-
-            block(rendered, context.vars, context, opts)
-
-          {:capture, name, body} ->
-            {text, vars, context} = run(body, vars, context, opts, [])
-            {[], Map.put(vars, name, IO.iodata_to_binary(text)), context}
-
-          {:object, object} ->
-            {:ok, text, context} = Object.render(object, put_vars(context, vars), opts)
-            {text, context.vars, context}
-
-          {:tag, tag} ->
-            {body, context} = Tag.eval(tag, put_vars(context, vars), opts)
-            block(body, context.vars, context, opts)
-        end
-      catch
-        {exp, text, context} when exp in [:break_exp, :continue_exp] ->
-          throw({exp, :lists.reverse([text | acc]), context})
-      end
-
-    run(rest, vars, context, opts, [output | acc])
-  end
-
-  # Missing branches and empty branches are distinct in MG's public iolists.
-  defp block(nil, vars, context, _), do: {"", vars, context}
-  defp block(false, vars, context, _), do: {"", vars, context}
-  defp block([text: text], vars, context, _), do: {[text], vars, context}
-  defp block(body, vars, context, opts), do: run(body, vars, context, opts, [])
-
-  defp branch({:branch, test, negate, yes, no}, vars, context, opts) do
-    if condition(test, vars, context, opts) != negate,
-      do: block(yes, vars, context, opts),
-      else: branch(no, vars, context, opts)
-  end
-
-  defp branch(body, vars, context, opts), do: block(body, vars, context, opts)
-
-  defp condition({:compare, a, op, b}, vars, ctx, opts),
-    do: Expression.eval_op(value(a, vars, ctx, opts), op, value(b, vars, ctx, opts))
-
-  defp condition(test, vars, ctx, opts), do: Expression.eval(value(test, vars, ctx, opts))
-
-  defp value({:literal, value}, _, _, _), do: value
-
-  defp value({:range, first, last}, vars, context, opts) do
-    first = value(first, vars, context, opts)
-    last = value(last, vars, context, opts)
-    first..last
-  end
-
-  defp value({:get, key, []}, _vars, {key, item, _}, _) when not is_nil(item), do: item
-
-  defp value({:get, key, []}, vars, {key, nil, context}, _) do
-    with nil <- Map.get(vars, key), do: Map.get(context.counter_vars, key)
-  end
-
-  defp value({:get, key, keys}, vars, {key, item, context}, opts) do
-    with nil <- access(item, keys, context.matcher_module, opts),
-         nil <- read(vars, key, keys, context.matcher_module, opts),
-         do: read(context.counter_vars, key, keys, context.matcher_module, opts)
-  end
-
-  defp value({:get, _, _} = get, vars, {_, _, context}, opts), do: value(get, vars, context, opts)
-
-  defp value({:get, key, []}, vars, context, _) do
-    with nil <- Map.get(context.iteration_vars, key),
-         nil <- Map.get(vars, key),
-         do: Map.get(context.counter_vars, key)
-  end
-
-  defp value({:get, key, keys}, vars, context, opts) do
-    with nil <- read(context.iteration_vars, key, keys, context.matcher_module, opts),
-         nil <- read(vars, key, keys, context.matcher_module, opts),
-         do: read(context.counter_vars, key, keys, context.matcher_module, opts)
-  end
-
-  defp value({:path, keys}, vars, context, opts) do
-    case Context.get_in(
-           put_vars(context, vars),
-           keys,
-           [:iteration_vars, :vars, :counter_vars],
-           opts
-         ) do
-      {:ok, value} -> value
-      _ -> nil
+  # A partial interpolating only the bound value can build each output
+  # row in order, without a new scope or a reversed intermediate list.
+  def render_rows(values, key, entries, context, opts) do
+    case fields(entries, key) do
+      nil -> render_items(values, key, entries, context, opts)
+      fields -> {:lists.map(&row(fields, &1, opts, context.render_mode), values), context}
     end
   end
 
-  defp value({:call, fun, input}, vars, ctx, opts) do
-    v = value(input, vars, ctx, opts)
+  defp fields([], _), do: []
+
+  defp fields([text | rest], key) when is_binary(text) do
+    if tail = fields(rest, key), do: [text | tail]
+  end
+
+  defp fields([{:out, {:get, key, path}} | rest], key) do
+    if tail = fields(rest, key), do: [path | tail]
+  end
+
+  defp fields(_, _), do: nil
+
+  defp row([], _, _, _), do: []
+
+  defp row([text | rest], item, opts, mode) when is_binary(text),
+    do: [text(text, mode) | row(rest, item, opts, mode)]
+
+  defp row([[field] | rest], item, opts, mode)
+       when not is_struct(item) and is_binary(:erlang.map_get(field, item)),
+       do: [:erlang.map_get(field, item) | row(rest, item, opts, mode)]
+
+  defp row([path | rest], item, opts, mode),
+    do: [Argument.stringify!(access(item, path, opts)) | row(rest, item, opts, mode)]
+
+  # Only fully prepared loops without references to forloop use this path.
+  # Passing the current binding directly avoids two map updates per item.
+  def render_items(values, key, entries, context, opts) do
+    items(values, key, entries, context.vars, context, opts, [])
+  end
+
+  defp items([], _, _, vars, context, _, acc), do: {:lists.reverse(acc), %{context | vars: vars}}
+
+  defp items([item | rest], key, body, vars, context, opts, acc) do
+    {row, vars, context} = run(body, vars, context, {key, item}, opts, [])
+    items(rest, key, body, vars, context, opts, [row | acc])
+  end
+
+  defp run([], vars, context, _binding, _opts, []), do: {[], vars, context}
+  defp run([], vars, context, _binding, _opts, [_] = acc), do: {acc, vars, context}
+  defp run([], vars, context, _binding, _opts, acc), do: {:lists.reverse(acc), vars, context}
+
+  defp run([text | rest], vars, context, binding, opts, acc) when is_binary(text) do
+    run(rest, vars, context, binding, opts, [text(text, context.render_mode) | acc])
+  end
+
+  defp run([%Solid.Tags.RawTag{text: value} | rest], vars, context, binding, opts, acc) do
+    output = raw(value, context.render_mode)
+    run(rest, vars, context, binding, opts, [[output] | acc])
+  end
+
+  defp run([{:emit, output} | rest], vars, context, binding, opts, acc),
+    do: run(rest, vars, context, binding, opts, [output | acc])
+
+  defp run([{:cycle, name, cycle} | rest], vars, context, binding, opts, acc) do
+    {context, literal} = Context.advance_cycle(context, name, cycle)
+    output = if literal, do: [literal.value], else: []
+    run(rest, vars, context, binding, opts, [output | acc])
+  end
+
+  defp run([{:counter, op, key, loc} | rest], vars, context, binding, opts, acc) do
+    {output, context} =
+      Solid.Tags.CounterTag.count(
+        op,
+        key,
+        read(context.counter_vars, key, context.matcher_options),
+        loc,
+        context
+      )
+
+    run(rest, vars, context, binding, opts, [output | acc])
+  end
+
+  defp run([%BreakTag{} | _], vars, context, _, _, acc),
+    do: throw({:break_exp, :lists.reverse([[] | acc]), put_vars(context, vars)})
+
+  defp run([%ContinueTag{} | _], vars, context, _, _, acc),
+    do: throw({:continue_exp, :lists.reverse([[] | acc]), put_vars(context, vars)})
+
+  defp run([{operation, expr} | rest], vars, context, binding, opts, acc)
+       when operation in [:out, :echo] or elem(operation, 0) == :set do
+    try do
+      value(expr, vars, context, binding)
+    catch
+      {:filter_error, error} when elem(operation, 0) == :set ->
+        run(rest, vars, Context.put_errors(context, error), binding, opts, [[] | acc])
+
+      {:filter_error, error} ->
+        context = Context.put_errors(context, error)
+        emit(operation, Exception.message(error), rest, vars, context, binding, opts, acc)
+    else
+      value -> emit(operation, value, rest, vars, context, binding, opts, acc)
+    end
+  end
+
+  defp run([%Text{text: text} | rest], vars, context, binding, opts, acc) do
+    run(rest, vars, context, binding, opts, [text(text, context.render_mode) | acc])
+  end
+
+  defp run([entry | rest], vars, context, binding, opts, acc) do
+    {result, vars, context} =
+      try do
+        case entry do
+          {:include, name, argument, loc} ->
+            args =
+              case argument do
+                nil -> %{}
+                {key, expr} -> %{key => value(expr, vars, context, binding)}
+              end
+
+            {result, context} =
+              IncludeTag.render_partial(name, args, loc, put_vars(context, vars), opts)
+
+            {List.wrap(result), vars, context}
+
+          {:case, subject, choices, default} ->
+            body = Map.get(choices, value(subject, vars, context, binding), default)
+            run(body, vars, context, binding, opts, [])
+
+          {:block, []} when context.render_mode == :mg ->
+            {"", vars, context}
+
+          {:block, body} ->
+            run(body, vars, context, binding, opts, [])
+
+          {:branch, test, yes, no} ->
+            {body, context} = branch(test, yes, no, vars, context, binding)
+
+            case body do
+              [] when context.render_mode == :mg -> {"", vars, context}
+              [] -> {[], vars, context}
+              [text] when is_binary(text) -> {[text(text, context.render_mode)], vars, context}
+              _ -> run(body, vars, context, binding, opts, [])
+            end
+
+          _ ->
+            {result, context} = do_render(entry, put_vars(context, vars), opts)
+            {result, context.vars, context}
+        end
+      catch
+        {exp, result, context} when exp in [:break_exp, :continue_exp] ->
+          throw({exp, :lists.reverse([result | acc]), context})
+      end
+
+    run(rest, vars, context, binding, opts, [result | acc])
+  end
+
+  # A raw MG tag returns Unicode code points. Preserve arbitrary byte
+  # sequences from the upstream parser if they cannot be decoded.
+  defp raw(value, :liquid), do: value
+
+  defp raw(value, :mg) do
+    case :unicode.characters_to_list(value) do
+      chars when is_list(chars) -> chars
+      _ -> value
+    end
+  end
+
+  @compile {:inline, emit: 8}
+  defp emit(:out, value, rest, vars, context, binding, opts, acc),
+    do: run(rest, vars, context, binding, opts, [Argument.stringify!(value) | acc])
+
+  defp emit(:echo, value, rest, vars, context, binding, opts, acc),
+    do: run(rest, vars, context, binding, opts, [[Argument.stringify!(value)] | acc])
+
+  defp emit({:set, name}, value, rest, vars, context, binding, opts, acc),
+    do: run(rest, Map.put(vars, name, value), context, binding, opts, [[] | acc])
+
+  # Custom spec/render tags can return a keyword tree, including a block
+  # containing upstream nodes. Keep the same context and break/continue flow.
+  defp do_render({:text, text}, context, _opts), do: {text, context}
+
+  defp do_render({:object, object}, context, opts) do
+    {:ok, text, context} = Object.render(object, context, opts)
+    {text, context}
+  end
+
+  defp do_render({:tag, tag}, context, opts) do
+    case Solid.Tag.eval(tag, context, opts) do
+      {nil, context} -> {"", context}
+      {body, context} -> render(List.wrap(body), context, opts)
+    end
+  end
+
+  defp do_render(%Object{argument: arg, filters: filters}, context, options) do
+    {:ok, result, context} = Argument.render(arg, context, filters, options)
+    {result, context}
+  end
+
+  defp do_render(tag, context, options) when is_struct(tag) do
+    case Renderable.render(tag, context, options) do
+      {[], updated} when tag.__struct__ == Solid.Tags.IfTag and context.render_mode == :mg ->
+        {"", updated}
+
+      {[], _} = rendered ->
+        rendered
+
+      # A planned branch may contain a single literal instead of a
+      # text struct. It still has the wrapping of a text node.
+      {[value], updated}
+      when is_binary(value) and tag.__struct__ in [Solid.Tags.IfTag, Solid.Tags.CaseTag, ForTag] ->
+        {[text(value, context.render_mode)], updated}
+
+      {[value], _} = rendered when is_binary(value) ->
+        rendered
+
+      # Partials and loops return rendered rows. A loop's unrendered else
+      # entries still need to go through the renderer.
+      {[row | _], _} = rendered
+      when is_list(row) and tag.__struct__ in [ForTag, IncludeTag, RenderTag] ->
+        rendered
+
+      {result, context} ->
+        render(List.wrap(result), context, options)
+    end
+  end
+
+  defp do_render(iolist, context, _options), do: {iolist, context}
+
+  defp branch({:truthy, arg}, yes, no, vars, context, binding) do
+    if value(arg, vars, context, binding), do: {yes, context}, else: {no, context}
+  end
+
+  defp branch({:compare, left, op, right, loc}, yes, no, vars, context, binding) do
+    case BinaryCondition.eval_op(
+           value(left, vars, context, binding),
+           op,
+           value(right, vars, context, binding)
+         ) do
+      true ->
+        {yes, context}
+
+      false ->
+        {no, context}
+
+      {:error, reason} ->
+        error = %Solid.ArgumentError{message: reason, loc: loc}
+        {[Exception.message(error)], Context.put_errors(context, error)}
+    end
+  end
+
+  defguardp plain(value)
+            when is_binary(value) or is_number(value) or is_atom(value) or is_list(value) or
+                   is_tuple(value) or (is_map(value) and not is_struct(value))
+
+  defp value(literal, _, _, _) when not is_tuple(literal), do: literal
+
+  # Include merges scopes at the top level, even for nil values. Choose the
+  # winning key *before* walking its path, without constructing a merged map.
+  defp value({:get, "parent", path}, _, context, :include),
+    do: access(context.counter_vars, path, context.matcher_options)
+
+  defp value({:get, key, path}, args, context, :include) do
+    cond do
+      is_map_key(context.iteration_vars, key) ->
+        access(:erlang.map_get(key, context.iteration_vars), path, context.matcher_options)
+
+      is_map_key(context.vars, key) ->
+        access(:erlang.map_get(key, context.vars), path, context.matcher_options)
+
+      is_map_key(args, key) ->
+        access(:erlang.map_get(key, args), path, context.matcher_options)
+
+      true ->
+        fetch(context.counter_vars, key, path, context.matcher_options)
+    end
+  end
+
+  defp value({:get, key, []}, _vars, _context, {key, item}) when plain(item) and not is_nil(item),
+    do: item
+
+  defp value({:get, key, [field] = path}, vars, context, {key, item}) do
+    case item do
+      %{^field => value} when not is_struct(item) and plain(value) and not is_nil(value) -> value
+      _ -> lookup_item(item, key, path, vars, context)
+    end
+  end
+
+  defp value({:get, key, keys}, vars, context, {key, item}),
+    do: lookup_item(item, key, keys, vars, context)
+
+  defp value({:get, key, []}, vars, context, _binding) do
+    with nil <- read(context.iteration_vars, key, context.matcher_options),
+         nil <- read(vars, key, context.matcher_options),
+         do: read(context.counter_vars, key, context.matcher_options)
+  end
+
+  defp value({:get, key, [field] = path}, vars, context, _binding) do
+    case context.iteration_vars do
+      %{^key => %{^field => value} = item}
+      when not is_struct(item) and plain(value) and not is_nil(value) ->
+        value
+
+      _ ->
+        lookup(key, path, vars, context)
+    end
+  end
+
+  defp value({:get, key, keys}, vars, context, _binding), do: lookup(key, keys, vars, context)
+
+  defp value({:index, key, index}, vars, context, binding) do
+    value({:get, key, [value(index, vars, context, binding)]}, vars, context, binding)
+  end
+
+  # Evaluate arguments before calling a filter. Only exceptions from the
+  # filter itself are converted to Liquid errors.
+  defp value({:call, fun, loc, input}, vars, context, binding) do
+    v = value(input, vars, context, binding)
 
     try do
       fun.(v)
     rescue
-      _ in [ArgumentError, UndefinedFunctionError] -> v
+      e in Solid.ArgumentError ->
+        throw({:filter_error, %{e | loc: loc}})
+
+      UndefinedFunctionError ->
+        throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
+
+      e in ArgumentError ->
+        throw({:filter_error, %Solid.ArgumentError{message: Exception.message(e), loc: loc}})
     end
   end
 
-  defp value({:call, fun, input, arg}, vars, ctx, opts) do
-    v = value(input, vars, ctx, opts)
-    a = value(arg, vars, ctx, opts)
-
-    try do
-      fun.(v, a)
-    rescue
-      _ in [ArgumentError, UndefinedFunctionError] -> v
-    end
+  defp value({:call, fun, loc, input, arg}, vars, context, binding) do
+    v = value(input, vars, context, binding)
+    a = value(arg, vars, context, binding)
+    binary_filter(fun, loc, v, a)
   end
 
-  defp value({:call, fun, input, a, b}, vars, ctx, opts) do
-    v = value(input, vars, ctx, opts)
-    a = value(a, vars, ctx, opts)
-    b = value(b, vars, ctx, opts)
+  defp value({:call, fun, loc, input, arg1, arg2}, vars, context, binding) do
+    v = value(input, vars, context, binding)
+    a = value(arg1, vars, context, binding)
+    b = value(arg2, vars, context, binding)
 
     try do
       fun.(v, a, b)
     rescue
-      _ in [ArgumentError, UndefinedFunctionError] -> v
+      e in Solid.ArgumentError ->
+        throw({:filter_error, %{e | loc: loc}})
+
+      UndefinedFunctionError ->
+        throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
+
+      e in ArgumentError ->
+        throw({:filter_error, %Solid.ArgumentError{message: Exception.message(e), loc: loc}})
     end
   end
 
-  defp read(scope, key, keys, matcher, opts) do
-    case scope do
-      %{^key => value} -> access(value, keys, matcher, opts)
+  @compile {:inline, binary_filter: 4}
+  defp binary_filter({:append, _}, _, a, b) when is_binary(a) and is_binary(b), do: a <> b
+  defp binary_filter({:prepend, _}, _, a, b) when is_binary(a) and is_binary(b), do: b <> a
+  defp binary_filter({:plus, _}, _, a, b) when is_integer(a) and is_integer(b), do: a + b
+  defp binary_filter({:minus, _}, _, a, b) when is_integer(a) and is_integer(b), do: a - b
+  defp binary_filter({:times, _}, _, a, b) when is_integer(a) and is_integer(b), do: a * b
+
+  defp binary_filter({:modulo, _}, _, a, b) when is_integer(a) and is_integer(b) and b != 0,
+    do: Integer.mod(a, b)
+
+  defp binary_filter({_, fun}, loc, a, b) do
+    fun.(a, b)
+  rescue
+    e in Solid.ArgumentError ->
+      throw({:filter_error, %{e | loc: loc}})
+
+    UndefinedFunctionError ->
+      throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
+
+    e in ArgumentError ->
+      throw({:filter_error, %Solid.ArgumentError{message: Exception.message(e), loc: loc}})
+  end
+
+  # Check the whole path at each scope: a missing or nil field can fall
+  # through to a value on a different object of the same name.
+  @compile {:inline, read: 3, fetch: 4}
+  defp read(data, key, opts) do
+    case data do
+      %{^key => value} when plain(value) -> value
+      %{^key => value} -> access(value, [], opts)
       _ -> nil
     end
   end
 
-  # Only plain maps with the bundled matcher can bypass protocol dispatch.
-  # Lists, structs and virtual size fields keep the application's match/3.
-  defp access(map, [key], _, _) when is_map(map) and not is_struct(map) and key != "size",
-    do: Map.get(map, key)
-
-  defp access(map, [key | keys], matcher, opts)
-       when is_map(map) and not is_struct(map) and key != "size",
-       do: read(map, key, keys, matcher, opts)
-
-  defp access(item, keys, matcher, opts) do
-    case matcher.match(item, keys, opts) do
+  # A missing implementation stops the search. Only a genuine miss or a
+  # nil match may expose a binding in the next scope.
+  defp lookup_item(item, key, keys, vars, context) do
+    case scoped(item, keys, context.matcher_options) do
+      :next -> lookup_vars(key, keys, vars, context)
       {:ok, value} -> value
+    end
+  end
+
+  defp lookup(key, keys, vars, context) do
+    case context.iteration_vars do
+      %{^key => item} -> lookup_item(item, key, keys, vars, context)
+      _ -> lookup_vars(key, keys, vars, context)
+    end
+  end
+
+  defp lookup_vars(key, keys, vars, context) do
+    case vars do
+      %{^key => item} ->
+        case scoped(item, keys, context.matcher_options) do
+          :next -> fetch(context.counter_vars, key, keys, context.matcher_options)
+          {:ok, value} -> value
+        end
+
+      _ ->
+        fetch(context.counter_vars, key, keys, context.matcher_options)
+    end
+  end
+
+  defp scoped(item, keys, opts) do
+    case Solid.Matcher.Builtins.lookup(item, keys, opts) do
+      {:ok, nil} -> :next
+      {:ok, value} -> {:ok, value}
+      {:error, {:protocol_not_implemented, _}} -> {:ok, nil}
+      _ -> :next
+    end
+  end
+
+  defp fetch(data, key, keys, opts) do
+    case data do
+      %{^key => value} -> access(value, keys, opts)
+      _ -> nil
+    end
+  end
+
+  defp access(value, [], _) when plain(value), do: value
+
+  defp access(data, [key | keys], opts) when is_map_key(data, key) and not is_struct(data),
+    do: access(:erlang.map_get(key, data), keys, opts)
+
+  defp access(value, keys, opts) do
+    case Solid.Matcher.Builtins.lookup(value, keys, opts) do
+      {:ok, result} -> result
       _ -> nil
     end
   end

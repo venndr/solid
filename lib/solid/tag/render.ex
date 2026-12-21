@@ -40,10 +40,13 @@ defmodule Solid.Tag.Render do
     {:ok, template, context} = Solid.Argument.get(template_binding, context, options)
     args = Keyword.get(argument_binding, :named_arguments, [])
     binding = Keyword.get(with_binding, :with_parameter, [])
-    args = if binding == [], do: args, else: Keyword.merge(args, Enum.reverse(binding))
+    args = args ++ Enum.reverse(binding)
     {vars, context} = Solid.Argument.bindings(args, context, options)
 
-    case Solid.Partial.load(template, context, options) do
+    # Direct users of this callback expect a keyword tree in their cache.
+    parse_opts = Keyword.put_new(options, :parser, Solid.Parser.Legacy)
+
+    case Solid.Partial.load(template, context, parse_opts) do
       {{:ok, template}, context} ->
         {text, context} = Solid.Partial.render(template, vars, context, options)
         {[text: text], context}

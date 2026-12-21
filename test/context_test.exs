@@ -1,4 +1,4 @@
-defmodule Solid.ContextTest do
+defmodule Solid.LegacyContextTest do
   use ExUnit.Case, async: true
   alias Solid.Context
 

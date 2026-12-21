@@ -1,34 +1,30 @@
-defmodule Solid.UndefinedVariableError do
-  defexception [:variable]
-
-  @impl true
-  def message(exception), do: "Undefined variable #{exception.variable}"
-end
-
-defmodule Solid.UndefinedFilterError do
-  defexception [:filter]
-
-  @impl true
-  def message(exception), do: "Undefined filter #{exception.filter}"
-end
-
 defmodule Solid.Context do
+  alias Solid.{AccessLiteral, AccessVariable, Argument, Literal, Variable}
+
   defstruct vars: %{},
             counter_vars: %{},
+            render_mode: :liquid,
             iteration_vars: %{},
             cycle_state: %{},
+            registers: %{},
             partials: nil,
             errors: [],
-            matcher_module: Solid.Matcher
+            matcher_module: Solid.Matcher,
+            matcher_options: [],
+            tags: Solid.Tag.default_tags()
 
   @type t :: %__MODULE__{
           vars: map,
           counter_vars: map,
+          render_mode: :mg | :liquid,
           iteration_vars: %{optional(String.t()) => term},
           cycle_state: map,
-          partials: map() | nil | :external | {binary(), module(), binary()},
-          errors: [Exception.t()],
-          matcher_module: module
+          registers: map,
+          partials: Solid.Partial.state(),
+          errors: Solid.errors(),
+          matcher_module: module,
+          matcher_options: keyword(),
+          tags: %{String.t() => module}
         }
   @type scope :: :counter_vars | :vars | :iteration_vars
 
@@ -43,27 +39,186 @@ defmodule Solid.Context do
   end
 
   @doc """
-  Get data from context respecting the scope order provided.
+  Get data from context respecting the provided scope order.
 
   Possible scope values: :counter_vars, :vars or :iteration_vars
-
-  `opts` is passed through to the matcher so it can reach data threaded
-  via the render options.
   """
-  @spec get_in(t(), [term()], [scope], keyword()) ::
-          {:ok, term} | {:error, {:not_found, [term()]}}
-  def get_in(context, key, scopes, opts \\ []) do
-    key = if references?(key), do: resolve_references(context, key, scopes, opts), else: key
-    lookup_key(context, key, scopes, opts)
+  @spec get_in(t, Variable.t(), [scope], keyword) ::
+          {:ok, term, t}
+          | {:error, {:not_found, [term()]}, t}
+          | {:error, {{:protocol_not_implemented, module}, [term()]}, t}
+  def get_in(context, variable, scopes, opts \\ [])
+
+  def get_in(context, keys, scopes, opts) when is_list(keys) do
+    keys = resolve_references(context, keys, scopes, opts)
+    lookup_key(context, keys, scopes, opts)
   end
 
-  defp references?([]), do: false
-  defp references?([{:reference, _} | _]), do: true
-  defp references?([_ | tail]), do: references?(tail)
+  def get_in(context, %Variable{identifier: id, accesses: []}, scopes, opts)
+      when is_binary(id) do
+    get_from_scopes(scopes, context, [id], :not_found, opts)
+  end
+
+  def get_in(
+        context,
+        %Variable{identifier: id, accesses: [%AccessLiteral{value: key}]},
+        scopes,
+        opts
+      )
+      when is_binary(id) do
+    get_from_scopes(scopes, context, [id, key], :not_found, opts)
+  end
+
+  def get_in(context, variable, scopes, opts) do
+    {keys, context} = resolve_accesses(variable.accesses, [], context, opts)
+    # A leading bracket ({{ [foo] }}) starts directly on the scope map.
+    keys = if variable.identifier, do: [variable.identifier | keys], else: keys
+    get_from_scopes(scopes, context, keys, :not_found, opts)
+  end
+
+  defp resolve_accesses([], keys, context, _opts), do: {:lists.reverse(keys), context}
+
+  defp resolve_accesses([%AccessLiteral{value: value} | rest], keys, context, opts) do
+    resolve_accesses(rest, [value | keys], context, opts)
+  end
+
+  defp resolve_accesses([%AccessVariable{variable: access_variable} | rest], keys, context, opts) do
+    {:ok, v, context} = Argument.get(access_variable, context, [], opts)
+    resolve_accesses(rest, [v | keys], context, opts)
+  end
+
+  @spec get_counter(t, [String.t()]) :: term | nil
+  def get_counter(context, name) do
+    case get_from_scope(context, :counter_vars, name, context.matcher_options) do
+      {:ok, value} -> value
+      {:error, :not_found} -> nil
+    end
+  end
+
+  # `blank` and `empty` read as `""`, so `cycle empty, 'a'` shares the state of `cycle '', 'a'`
+  defp cycle_slug(%Literal{value: %struct{}}) when struct in [Literal.Blank, Literal.Empty],
+    do: cycle_slug(%Literal{loc: nil, value: ""})
+
+  # `inspect/2` keeps apart values that print the same, such as `nil` and `''`, or `1` and `'1'`.
+  # Without the limits, long strings that start the same would share their state
+  defp cycle_slug(%Literal{value: value}),
+    do: "l:" <> inspect(value, limit: :infinity, printable_limit: :infinity)
+
+  defp cycle_slug(%Variable{} = variable) do
+    # Using inspect here to include Parser.Loc and ensure variables are always different because that's how liquid treats it
+    "v:#{inspect(variable)}-" <> cycle_slug(variable.accesses)
+  end
+
+  # Unlike a plain variable, a range is keyed on its text alone: two tags that both cycle
+  # over `(a..b)` share their state
+  defp cycle_slug(%Solid.Range{start: start, finish: finish}) do
+    "r:" <> range_bound_slug(start) <> ".." <> range_bound_slug(finish)
+  end
+
+  defp cycle_slug(%AccessLiteral{value: value}), do: "al:#{value}"
+  defp cycle_slug(%AccessVariable{variable: variable}), do: "av:#{variable}"
+
+  defp cycle_slug(list) when is_list(list) do
+    list
+    |> Enum.map(&cycle_slug/1)
+    |> Enum.join(",")
+  end
+
+  defp range_bound_slug(%Variable{original_name: name}), do: "v:" <> name
+
+  defp range_bound_slug(%Literal{value: %struct{}}) when struct in [Literal.Blank, Literal.Empty],
+    do: "l:"
+
+  defp range_bound_slug(%Literal{value: value}), do: "l:#{value}"
 
   @doc """
   Find the current value that `cycle` must return
   """
+  @spec run_cycle(t(), name :: Argument.t() | nil, values :: [Argument.t()]) ::
+          {t(), Argument.t() | nil}
+  def run_cycle(context, name, values) do
+    {name, context} =
+      if name do
+        # Liquid gem seems to evaluate when it's properly named
+        {:ok, value, context} = Argument.get(name, context, [], context.matcher_options)
+        {value, context}
+      else
+        {cycle_slug(values), context}
+      end
+
+    advance_cycle(context, name, cycle_to_map(values))
+  end
+
+  @doc false
+  def prepare_cycle(values), do: {cycle_slug(values), cycle_to_map(values)}
+
+  @doc false
+  def advance_cycle(%__MODULE__{cycle_state: cycle_state} = context, name, values) do
+    case Map.get(cycle_state, name) do
+      {current_index, cycle_map} ->
+        limit = map_size(cycle_map)
+        next_index = if current_index + 1 < limit, do: current_index + 1, else: 0
+
+        cycle_state = %{context.cycle_state | name => {next_index, values}}
+
+        {%{context | cycle_state: cycle_state}, Map.get(values, next_index)}
+
+      nil ->
+        cycle_state = Map.put_new(cycle_state, name, {0, values})
+        {%{context | cycle_state: cycle_state}, Map.get(values, 0)}
+    end
+  end
+
+  defp cycle_to_map(cycle), do: cycle_to_map(cycle, 0, %{})
+  defp cycle_to_map([], _index, acc), do: acc
+
+  defp cycle_to_map([value | rest], index, acc),
+    do: cycle_to_map(rest, index + 1, Map.put(acc, index, value))
+
+  defp get_from_scope(context, scope, variable, opts)
+       when scope in [:vars, :counter_vars, :iteration_vars] do
+    data = Map.fetch!(context, scope)
+
+    # A scope is not a value the template can read properties of: `size` and
+    # `first` name a variable here, never the size or first entry of the scope.
+    # So a matcher is not asked about a name a plain-map scope lacks
+    if guarded_scope?(context, scope) and missing_root?(data, variable),
+      do: {:error, :not_found},
+      else: Solid.Matcher.Builtins.resolve(context.matcher_module, data, variable, opts)
+  end
+
+  # `iteration_vars` and `vars` are built by Solid, always with string keys.
+  # `counter_vars` holds the render data, which a custom matcher may resolve
+  # in its own way (e.g. atom keys), so it is handed every name there
+  defp guarded_scope?(_context, scope) when scope in [:iteration_vars, :vars], do: true
+
+  defp guarded_scope?(context, :counter_vars),
+    do: context.matcher_module == Solid.Matcher and Solid.Matcher.Builtins.builtin?(%{})
+
+  defp missing_root?(data, [key | _]) when is_map(data) and not is_struct(data),
+    do: not Map.has_key?(data, key)
+
+  defp missing_root?(_data, _variable), do: false
+
+  # Walk scopes in priority order, returning the first non-nil match. A nil
+  # match only wins if no lower-priority scope holds a non-nil value.
+  defp get_from_scopes(scope, context, variable, :not_found, opts) when is_atom(scope),
+    do: Tuple.insert_at(get_from_scope(context, scope, variable, opts), 2, context)
+
+  defp get_from_scopes([], context, variable, :not_found, _),
+    do: {:error, {:not_found, variable}, context}
+
+  defp get_from_scopes([], context, _variable, :nil_found, _), do: {:ok, nil, context}
+
+  defp get_from_scopes([scope | scopes], context, variable, found, opts) do
+    case get_from_scope(context, scope, variable, opts) do
+      {:ok, nil} -> get_from_scopes(scopes, context, variable, :nil_found, opts)
+      {:ok, value} -> {:ok, value, context}
+      {:error, {:protocol_not_implemented, _} = reason} -> {:error, {reason, variable}, context}
+      _error -> get_from_scopes(scopes, context, variable, found, opts)
+    end
+  end
+
   @spec run_cycle(t(), [values: [String.t()]] | [name: String.t(), values: [String.t()]]) ::
           {t(), String.t()}
   def run_cycle(%__MODULE__{cycle_state: cycle_state} = context, cycle) do
@@ -104,35 +259,17 @@ defmodule Solid.Context do
   # remaining scopes are never evaluated. An {:ok, nil} match is kept as a
   # fallback but can still be overridden by a non-nil match from a later scope.
   defp lookup_key(context, key, scopes, opts) do
-    lookup_key(context, key, scopes, opts, :missing)
-  end
-
-  defp lookup_key(_context, key, [], _opts, :missing), do: {:error, {:not_found, key}}
-  defp lookup_key(_context, _key, [], _opts, :nil_found), do: {:ok, nil}
-
-  defp lookup_key(context, key, [scope | scopes], opts, found) do
-    case get_from_scope(context, scope, key, opts) do
-      {:ok, nil} -> lookup_key(context, key, scopes, opts, :nil_found)
-      {:ok, _} = value -> value
-      _ -> lookup_key(context, key, scopes, opts, found)
-    end
-  end
-
-  defp cycle_to_map(cycle), do: cycle_to_map(cycle, 0, %{})
-  defp cycle_to_map([], _, map), do: map
-
-  defp cycle_to_map([head | tail], index, map),
-    do: cycle_to_map(tail, index + 1, Map.put(map, index, head))
-
-  defp get_from_scope(context, :vars, key, opts) do
-    context.matcher_module.match(context.vars, key, opts)
-  end
-
-  defp get_from_scope(context, :counter_vars, key, opts) do
-    context.matcher_module.match(context.counter_vars, key, opts)
-  end
-
-  defp get_from_scope(context, :iteration_vars, key, opts) do
-    context.matcher_module.match(context.iteration_vars, key, opts)
+    Enum.reduce_while(scopes, {:error, {:not_found, key}}, fn scope, acc ->
+      case Solid.Matcher.Builtins.resolve(
+             context.matcher_module,
+             Map.fetch!(context, scope),
+             key,
+             opts
+           ) do
+        {:ok, nil} -> {:cont, {:ok, nil}}
+        {:ok, _} = value -> {:halt, value}
+        _error -> {:cont, acc}
+      end
+    end)
   end
 end

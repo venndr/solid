@@ -37,7 +37,8 @@ defmodule Solid.Parser.Output do
         {:ok, :lists.reverse(text(source, acc))}
 
       {size, _} ->
-        <<before::binary-size(size), rest::binary>> = source
+        before = binary_part(source, 0, size)
+        rest = binary_part(source, size, byte_size(source) - size)
 
         case object(rest) do
           {:ok, [entry], tail, _, _, _} -> scan(tail, [entry | text(prefix(before, rest), acc)])

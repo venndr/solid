@@ -1,0 +1,39 @@
+{
+  "words" : ["a", null, "b", null, "c"],
+  "hashes" : [{ "a" : "A" }, { "a" : null }, { "a" : "C "}],
+  "var" : 1000,
+  "float" : 1000.0,
+  "array" : ["a", "B", "c"],
+  "nested_array" : [["a", ["b"]], ["c", "d"]],
+  "numbers": [{ "key" : 1 }, { "key" : 10 }, { "key" : 20 }],
+  "my_array" : [1, 2, 3],
+  "my_numbers" : [1, 2.0, 3],
+  "my_floats" : [1.1, 1.9, 3],
+  "string" : "A string",
+  "fruits" : "apples, oranges, peaches, plums",
+  "input": "hello %{first_name}, %{last_name}", "surname": "john",
+  "my_string" : "abba abba cde cde",
+  "posts" : [{ "title" : "Title 1" }, { "title" : null }, [{"title" : "Title 3"}]],
+  "weird_posts" : [{ "title" : "Title 1" }, { "title" : "Title 2" }, 123, []],
+  "post" : { "title" : "Title 1" },
+  "var_nil": null,
+  "var_false": false,
+  "var_empty_array": [],
+  "var_empty_string": "",
+  "var_empty_hash": {},
+  "whitespace_string": " a b\nc\t\td\r\ne  f\u000bg\u000ch ",
+  "truthy_rows": [
+    { "x": 0, "i": 0 }, { "x": 1, "i": 1 }, { "x": true, "i": 2 },
+    { "x": false, "i": 3 }, { "x": null, "i": 4 }, { "x": "", "i": 5 },
+    { "x": [], "i": 6 }, { "x": {}, "i": 7 }, { "i": 8 }, { "x": "no", "i": 9 }
+  ],
+  "things" : ["a", { "b" : [1, null, "c", 2.5] }, {}, [{}]],
+  "mixed_types" : [{}, 1, "4"],
+  "strings_with_nil": ["b", null, "C", "a", null, "D"],
+  "items": [
+    { "i": 0, "k": "b", "n": 10 }, { "i": 1, "k": "C", "n": 9 }, { "i": 2, "n": 100 },
+    { "i": 3, "k": "a", "n": 8 }, { "i": 4, "k": "D", "n": 1 }
+  ],
+  "items_with_nil": [{ "i": 0, "x": 1 }, null, { "i": 2, "x": 2 }],
+  "dupes": [{ "i": 0, "k": "a" }, { "i": 1, "k": "b" }, { "i": 2, "k": "a" }, { "i": 3 }, { "i": 4 }]
+}

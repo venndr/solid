@@ -1,68 +1,74 @@
 defmodule Solid.Tag do
-  @moduledoc """
-  This module define behaviour for tags.
+  alias Solid.{Lexer, ParserContext, Renderable, Tags}
+  alias Solid.Parser.Loc
 
-  To implement new tag you need to create new module that implement the `Tag` behaviour:
+  @callback parse(
+              tag_name :: binary,
+              Loc.t(),
+              ParserContext.t()
+            ) ::
+              {:ok, Renderable.t(), ParserContext.t()}
+              | {:error, reason :: binary, Lexer.loc()}
+              | {:error, reason :: binary, rest :: binary, Lexer.loc()}
 
-      defmodule MyCustomTag do
-        import NimbleParsec
-        @behaviour Solid.Tag
+  @callback spec(module()) :: NimbleParsec.t()
+  @callback render(list(), Solid.Context.t(), keyword()) ::
+              {list(Solid.Template.rendered_data()), Solid.Context.t()} | String.t() | list()
 
-        @impl true
-        def spec(_parser) do
-          space = Solid.Parser.Literal.whitespace(min: 0)
+  @optional_callbacks parse: 3, spec: 1, render: 3
 
-          ignore(string("{%"))
-          |> ignore(space)
-          |> ignore(string("my_tag"))
-          |> ignore(space)
-          |> ignore(string("%}"))
-        end
+  def default_tags do
+    %{
+      "#" => Tags.InlineCommentTag,
+      "assign" => Tags.AssignTag,
+      "break" => Tags.BreakTag,
+      "capture" => Tags.CaptureTag,
+      "case" => Tags.CaseTag,
+      "comment" => Tags.CommentTag,
+      "continue" => Tags.ContinueTag,
+      "cycle" => Tags.CycleTag,
+      "decrement" => Tags.CounterTag,
+      "doc" => Tags.DocTag,
+      "echo" => Tags.EchoTag,
+      "for" => Tags.ForTag,
+      "if" => Tags.IfTag,
+      "include" => Tags.IncludeTag,
+      "ifchanged" => Tags.IfchangedTag,
+      "increment" => Tags.CounterTag,
+      "raw" => Tags.RawTag,
+      "render" => Tags.RenderTag,
+      "unless" => Tags.IfTag,
+      "tablerow" => Tags.TablerowTag
+    }
+  end
 
-        @impl true
-        def render(_tag, _context, _options) do
-          [text: "my first tag"]
-        end
-      end
+  @spec parse(tag_name :: binary, Loc.t(), ParserContext.t()) ::
+          {:ok, Renderable.t(), ParserContext.t()}
+          | {:error, reason :: binary, Lexer.loc()}
+          | {:error, reason :: binary, rest :: binary, Lexer.loc()}
+  def parse(tag_name, loc, context) do
+    module = (context.tags || default_tags())[tag_name]
 
-  - `spec` define how to parse your tag
-  - `render` define how to render your tag
+    if module && !excluded?(tag_name, context) do
+      module.parse(tag_name, loc, context)
+    else
+      {:error, "Unexpected tag '#{tag_name}'", %{line: loc.line, column: loc.column}}
+    end
+  end
 
-  Then add the tag to your parser
+  @doc false
+  def enabled?(name, module, context) do
+    (context.tags || default_tags())[name] == module and !excluded?(name, context)
+  end
 
-      defmodule MyParser do
-        use Solid.Parser.Base, custom_tags: [MyCustomTag]
-      end
+  defp excluded?(name, context) do
+    parser = context.opts[:parser]
 
-  Then pass the custom parser as option
-
-      "{% my_tag %}"
-      |> Solid.parse!(parser: MyParser)
-      |> Solid.render()
-
-  Control flow tags can change the information Liquid shows using programming logic.
-
-  More info: https://shopify.github.io/liquid/tags/control-flow/
-  """
+    parser && function_exported?(parser, :__solid_excluded__, 0) &&
+      name in parser.__solid_excluded__()
+  end
 
   alias Solid.Context
-
-  @doc """
-  Build and return `NimbleParsec` expression to parse your tag. There are some helper expressions that can be used:
-  - `Solid.Parser.Literal`
-  - `Solid.Parser.Variable`
-  - `Solid.Parser.Argument`
-  """
-
-  @callback spec(module) :: NimbleParsec.t()
-
-  @doc """
-  Define how to render your tag.
-  Third argument are the options passed to `Solid.render/3`
-  """
-
-  @callback render(list(), Solid.Context.t(), keyword()) ::
-              {list(Solid.Template.rendered_data()), Solid.Context.t()} | String.t()
 
   @doc """
   Basic custom tag spec that accepts optional arguments

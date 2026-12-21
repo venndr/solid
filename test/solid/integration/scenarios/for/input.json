@@ -1,0 +1,39 @@
+{
+  "var" : [1,2,3,4],
+  "values" : [1, 2, 3, 4, 5],
+  "array" : [1, 2, 3, 4, 5, 6],
+  "evens" : [2, 4, 6, 8, 10, 12],
+  "string" : "Hello World",
+  "outer" : [[1, 2, 3], [1, 2, 3]],
+  "item" : {
+    "labels" : ["foo", "bar", "baz"]
+  },
+  "collection" : { "key" : "value" },
+  "products": [
+    {
+      "title": "glas",
+      "type": "kitchen"
+    },
+    {
+      "title": "pan",
+      "type": "kitchen"
+    },
+    {
+      "title": "vase",
+      "type": "livingroom"
+    }
+  ],
+  "var_true": true,
+  "var_false": false,
+  "var_nil": null,
+  "var_number": 5,
+  "var_float": 1.5,
+  "var_empty_string": "",
+  "var_string": "hello",
+  "var_empty_array": [],
+  "var_empty_hash": {},
+  "var_hash": { "a": 1, "b": 2 },
+  "var_list_negative": [-1],
+  "var_list_code_point": [50],
+  "var_list_text": ["2"]
+}

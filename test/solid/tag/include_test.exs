@@ -138,12 +138,12 @@ defmodule Solid.Tag.IncludeTest do
 
   test "a registered include takes precedence, and a parser can exclude the built-in tag" do
     source = "{% include 'card' %}"
-    template = Solid.parse!(source, parser: CustomFooParser)
+    template = Solid.parse!(source, parser: Solid.MGParser)
 
     assert template |> Solid.render!(%{}, prefix: "custom-") |> IO.iodata_to_binary() ==
              "custom-card"
 
-    assert {:error, %TemplateError{}} = Solid.parse(source, parser: NoRenderParser)
+    assert {:error, %TemplateError{}} = Solid.parse(source, parser: Solid.MGRestrictedParser)
   end
 
   test "malformed bindings and non-string names never call the file system" do
@@ -264,7 +264,7 @@ defmodule Solid.Tag.IncludeTest do
     assert render(source, %{}, files, cache_module: Cache) == "allowed"
 
     for {templates, opts} <- [{FileSystem.prepare(files), []}, {files, [cache_module: Cache]}] do
-      options = [file_system: {Files, templates}, parser: NoRenderParser] ++ opts
+      options = [file_system: {Files, templates}, parser: Solid.MGRestrictedParser] ++ opts
       assert {:error, [%TemplateError{}], [[]]} = Solid.render(Solid.parse!(source), %{}, options)
     end
   end

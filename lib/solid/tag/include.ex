@@ -5,7 +5,7 @@ defmodule Solid.Tag.Include do
   """
   import NimbleParsec
   alias Solid.Parser.{Argument, BaseTag, Literal}
-  alias Solid.{Context, Partial}
+  alias Solid.Context
 
   @behaviour Solid.Tag
 
@@ -56,49 +56,21 @@ defmodule Solid.Tag.Include do
     {vars, context} =
       Solid.Argument.bindings(Keyword.get(args, :named_arguments, []), context, opts)
 
-    {binding, context} = binding(args[:binding], name, context, opts)
-
-    case Partial.load(name, context, opts) do
-      {{:ok, template}, context} ->
-        {text, context} = rows(binding, vars, template, context, opts)
-        {[text: text], context}
-
-      {{:error, error}, context} ->
-        {[], Context.put_errors(context, error)}
-    end
+    {rows, context} = rows(args[:binding], name, vars, context, opts)
+    {text, context} = Solid.Tags.IncludeTag.render_partial(name, rows, nil, context, opts)
+    {[text: text], context}
   end
 
-  defp binding(nil, _, context, _), do: {nil, context}
+  defp rows(nil, _, vars, context, _), do: {vars, context}
 
-  defp binding([kind, arg | names], name, context, opts) do
+  defp rows([kind, arg | names], name, vars, context, opts) do
     {:ok, value, context} = Solid.Argument.get([arg], context, opts)
     key = List.first(names) || Path.basename(name)
-    {{kind, key, value}, context}
-  end
 
-  defp rows(nil, vars, template, context, opts),
-    do: Partial.render(template, scope(vars, context), context, opts)
-
-  defp rows({"for", key, items}, vars, template, context, opts) when is_list(items) do
-    base = scope(vars, context)
-
-    shadowed =
-      key == "parent" or is_map_key(context.vars, key) or is_map_key(context.iteration_vars, key)
-
-    Enum.map_reduce(items, context, fn item, context ->
-      values = if shadowed, do: base, else: Map.put(base, key, item)
-      Partial.render(template, values, context, opts)
-    end)
-  end
-
-  defp rows({_, key, value}, vars, template, context, opts),
-    do: rows(nil, Map.put(vars, key, value), template, context, opts)
-
-  defp scope(args, context) do
-    context.counter_vars
-    |> Map.merge(args)
-    |> Map.merge(context.vars)
-    |> Map.merge(context.iteration_vars)
-    |> Map.put("parent", context.counter_vars)
+    if kind == "for" and is_list(value) do
+      {{value, key, vars}, context}
+    else
+      {Map.put(vars, key, value), context}
+    end
   end
 end

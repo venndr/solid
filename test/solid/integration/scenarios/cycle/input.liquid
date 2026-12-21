@@ -1,0 +1,43 @@
+{% cycle "one", "two", "three" %}
+{% cycle
+"one", "two", "three" %}
+{% cycle "one", "two", "three" %}
+{% cycle "one", "two", "three" %}
+{% cycle "one", "two", "three" %}
+{% cycle "one", "two", "three" %}
+{% cycle "one", "two", "three" %}
+{% cycle "one", "two", "three" %}
+
+{% cycle "1one", "2two", "3three" %}
+{% cycle "1one", "2two", "3three" %}
+{% cycle "1one", "2two", "3three" %}
+{% cycle "1one", "2two", "3three" %}
+
+{% cycle "first": "one", "two", "three" %}
+{% cycle "second": "one", "two", "three" %}
+{% cycle "second": "one", "two", "three" %}
+{% cycle "first": "one", "two", "three" %}
+
+{% cycle "second": "one", "two", "three" %}
+{% cycle "first": "one", "two", "three" %}
+
+{% cycle "second": "one", "two", "three" %}
+{% cycle "first": "one", "two", "three" %}
+
+{% cycle var1.var2.var3, "two", "three" %}
+{% cycle var1.var2.var3, "two", "three" %}
+
+{% cycle var1: "one", "two", "three" %}
+{% cycle var1: "one", "two", "three" %}
+{% cycle var1: "one" %}
+{% cycle var1: "one", "two", "three" %}
+blank and empty in a cycle read as '':
+[{% cycle empty, 'a' %}{% cycle '', 'a' %}{% cycle blank, 'a' %}{% cycle empty, 'a' %}]
+a range in an unnamed cycle; tags with the same range share state, even with variable bounds:
+[{% cycle (1..2), 1 %}|{% cycle (1..2), 1 %}|{% cycle (1..2), 1 %}]
+[{% cycle (a..b), 1 %}|{% cycle (a..b), 1 %}|{% cycle (a..c), 1 %}]
+[{% cycle (1..2) %}|{% cycle "1..2", 1 %}|{% cycle "1..2", 1 %}]
+literals that print the same keep separate state:
+[{% cycle 1, 'a' %}|{% cycle '1', 'a' %}|{% cycle 1, 'a' %}]
+[{% cycle true, 'b' %}|{% cycle 'true', 'b' %}|{% cycle true, 'b' %}]
+[{% cycle (3..4), 1 %}|{% cycle ('3'..4), 1 %}]

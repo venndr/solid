@@ -1,13 +1,6 @@
-# Solid
+# Solid for MG
 
-[![Build Status](https://github.com/edgurgel/solid/workflows/CI/badge.svg?branch=master)](https://github.com/edgurgel/solid/actions?query=workflow%3ACI)
-[![Module Version](https://img.shields.io/hexpm/v/solid.svg)](https://hex.pm/packages/solid)
-[![Hex Docs](https://img.shields.io/badge/hex-docs-lightgreen.svg)](https://hexdocs.pm/solid/)
-[![Total Download](https://img.shields.io/hexpm/dt/solid.svg)](https://hex.pm/packages/solid)
-[![License](https://img.shields.io/hexpm/l/solid.svg)](https://github.com/edgurgel/solid/blob/master/LICENSE.md)
-[![Last Updated](https://img.shields.io/github/last-commit/edgurgel/solid.svg)](https://github.com/edgurgel/solid/commits/master)
-
-Solid is an implementation in Elixir of the template language [Liquid](https://shopify.github.io/liquid/). It uses [nimble_parsec](https://github.com/plataformatec/nimble_parsec) to generate the parser.
+This fork of [Solid](https://github.com/edgurgel/solid) renders [Liquid](https://shopify.github.io/liquid/) templates in Elixir. It combines upstream's parser and standard filters with the MG extension APIs and render optimizations.
 
 ## Basic Usage
 
@@ -18,142 +11,106 @@ iex> Solid.render!(template, %{ "user" => %{ "name" => "José" } }) |> to_string
 "My name is José"
 ```
 
-## Sigil Support
-
-Solid provides a `~LIQUID` sigil for validating and compiling templates at compile time:
-
-```elixir
-import Solid.Sigil
-
-# Validates syntax at compile time
-template = ~LIQUID"""
-Hello, {{ name }}!
-"""
-
-# Use the compiled template
-Solid.render!(template, %{"name" => "World"})
-```
-
-The sigil will raise helpful CompileError messages with line numbers and context when templates contain syntax errors.
-Experimental VSCode syntax highlighting is available with the [Liquid Sigil](https://marketplace.visualstudio.com/items?itemName=JakubSkalecki.liquid-sigil) extension.
-
 ## Installation
 
-Pin this MG release in your Mix dependencies.
+Pin the MG release in your project's `mix.exs`.
 
 ```elixir
-def deps do
-  [{:solid, github: "venndr/solid", tag: "v0.20.0-mg"}]
+defp deps do
+  [{:solid, github: "venndr/solid", tag: "v0.20.1-mg"}]
 end
 ```
 
-## Including Solid in your project
+## Upgrading from v0.19.0-mg
 
-Solid comes with bundled matchers for the basic Elixir data types. To enable you to use your own
-implementations instead, the bundled matchers aren't included by default. This is necessary,
-because matchers implement a protocol, which means they can only be defined once for each type.
+- `Solid.render/3` returns `{:ok, output}` or `{:error, errors, partial_output}`. `Solid.render!/3` raises `Solid.RenderError` on errors. These functions retain MG's counter initialization, conditional evaluation and strict-variable handling. Use `IO.chardata_to_string(output)` to flatten output that may contain Unicode code points from a legacy `raw` block.
+- `Solid.render_with_errors/3` provides upstream diagnostics and Liquid counter semantics. It returns `{:ok, iodata, errors}` for permissive rendering and `{:error, errors, partial_iodata}` on strict failures.
+- `Solid.parse/2` accepts existing parser modules and the upstream `:tags` option. Filters in conditionals are enabled by default for MG. Pass `filters_in_conditional_tags: false` to disable them, including when rendering partials.
+- `Solid.Parser.parse/1` still returns a six-element NimbleParsec result. Use `Solid.Parser.parse_tree/2` for the upstream syntax tree. Treat the fields of `Solid.Template` as internal. Rebuild persistent caches when upgrading.
+- Existing file systems can return source strings and raise on missing templates. Solid also accepts `{:ok, source}` and `{:error, exception}` callbacks.
+- With a custom filter module, Solid tries the function with the render options appended, then the ordinary arity. The function can read per-request options without storing them globally.
 
-If you're happy to use the bundled matchers (the defaults), all you need to to do is to include a
-call to `use Solid` or `use Solid.Matcher.Builtins` in your application code. Which one you choose
-is up to you and effectually makes no difference. If you, on the other hand, want to replace some
-of the defaults in Solid, there is some nuance.
-
-By default, calling `use Solid` includes the bundled matchers and creates local methods for
-`render/3`, `render!/3`, `parse/2` and `parse!/2` in your wrapper module. To select which
-delegates are created, use the `:delegates` argument. The empty list or `false` omits all
-delegates.
-
-If you want to wrap Solid &ndash; it can be a convenient way to wrap calls to public methods for
-e.g. always including specific options &ndash; and _also_ want to bring your own matchers, pass
-the `:nomatchers` argument with any value.
-
-```elixir
-defmodule MyProject.Solid do
-  # `use Solid` by default creates delegates to `render/3`, `render!/3`, `parse/2` and
-  # `parse!/2` in your wrapper module. That means you can call `MyProject.Solid.render/3` etc,
-  # instead of using Solid methods directly. Using wrapper methods in your module can be a
-  # convenient way to e.g. including custom options. Always calling the public methods on
-  # your wrapper module makes it convenient to change from delegate to wrapped method later on.
-  #
-  # To pick which local methods are created, use the `delegates` argument.
-  # To not import the bundled matchers, use the `nomatchers` argument.
-
-  # wrap Solid, using all defaults
-  use Solid
-
-  # wrap Solid, but exclude the bundled matchers
-  use Solid, nomatchers: true
-
-  # wrap Solid, but exclude the delegated render methods
-  use Solid, delegates: [:parse, :parse!]
-end
-```
-
-The `use Solid.Matcher.Builtins` macro has options for cherry-picking the bundled matchers,
-refer to the module documentation for more details. Call `use Solid.Matcher.Builtins` in your
-module alongside your custom matchers and you're good to go.
-
-```elixir
-defmodule MyProject.Solid.Matchers do
-  # `use Solid.Matcher.Builtins` includes the bundled matchers for basic Elixir data types.
-  # If you want to bring your own custom implementation, use the `except` and `only`
-  # arguments for cherry-picking and add your own implementations to this module.
-
-  # use all the bundled matchers
-  use Solid.Matcher.Builtins
-
-  # exclude the matcher for the Map type
-  use Solid.Matcher.Builtins, except: [:map]
-
-  # only include the matchers for the Any and Atom types
-  use Solid.Matcher.Builtins, only: [:any, :atom]
-end
-```
+The engine uses Decimal for arithmetic. Review any application-level dependency overrides when updating to Decimal 3.
 
 ## Custom tags
 
-To implement a new tag you need to create a new module that implements the `Tag` behaviour:
+### MG parsers
+
+Continue to register modules that implement `Solid.Tag.spec/1` and `render/3` with `Solid.Parser.Base`. The parser is reused when loading partials. Custom tags take precedence over a built-in tag of the same name.
 
 ```elixir
-defmodule MyCustomTag do
-  import NimbleParsec
+defmodule Greeting do
   @behaviour Solid.Tag
 
   @impl true
-  def spec(_parser) do
-    space = Solid.Parser.Literal.whitespace(min: 0)
-
-    ignore(string("{%"))
-    |> ignore(space)
-    |> ignore(string("my_tag"))
-    |> ignore(space)
-    |> ignore(string("%}"))
-  end
+  def spec(_parser), do: Solid.Tag.basic("greeting")
 
   @impl true
-  def render(_tag, _context, _options) do
-    [text: "my first tag"]
+  def render(_args, context, opts), do: {[text: Keyword.fetch!(opts, :greeting)], context}
+end
+
+defmodule MyParser do
+  use Solid.Parser.Base, custom_tags: [Greeting], excluded_tags: [Solid.Tag.Raw]
+end
+
+template = Solid.parse!("{% greeting %}", parser: MyParser)
+{:ok, output} = Solid.render(template, %{}, greeting: "Welcome")
+IO.iodata_to_binary(output)
+# => "Welcome"
+```
+
+### Upstream tags
+
+For the upstream API, implement `Solid.Tag.parse/3` and return a struct that implements `Solid.Renderable`.
+
+```elixir
+defmodule CurrentYear do
+  @enforce_keys [:loc]
+  defstruct [:loc]
+
+  @behaviour Solid.Tag
+
+  @impl true
+  def parse("get_current_year", loc, context) do
+    with {:ok, [{:end, _}], context} <- Solid.Lexer.tokenize_tag_end(context) do
+      {:ok, %__MODULE__{loc: loc}, context}
+    end
+  end
+
+  defimpl Solid.Renderable do
+    def render(_tag, context, _options) do
+      {[to_string(Date.utc_today().year)], context}
+    end
   end
 end
 ```
 
-- `spec` defines how to parse your tag;
-- `render` defines how to render your tag.
-
-Now we need to add the tag to the parser
+Now to use it simply pass a `:tags` option to `Solid.parse/2` including your custom tag:
 
 ```elixir
-defmodule MyParser do
-  use Solid.Parser.Base, custom_tags: [MyCustomTag]
-end
+tags = Map.put(Solid.Tag.default_tags(), "get_current_year", CurrentYear)
+Solid.parse!("{% get_current_year %}", tags: tags)
 ```
 
-And finally pass the custom parser as an option:
+One can also pass a subset of the default tags if a more restricted environment is necessary:
 
 ```elixir
-"{% my_tag %}"
-|> Solid.parse!(parser: MyParser)
-|> Solid.render()
+# No comment tags allowed
+tags = Map.delete(Solid.Tag.default_tags(), "comment")
+Solid.parse!("{% comment %} {% endcomment %}", tags: tags)
+```
+
+An error will be presented as `comment` is not part of the allowed tags:
+
+```elixir
+** (Solid.TemplateError) Unexpected tag 'comment'
+1: {% comment %} {% endcomment %}
+   ^
+Unexpected tag 'endcomment'
+1: {% comment %} {% endcomment %}
+                 ^
+    (solid 1.0.0-rc1) lib/solid.ex:51: Solid.parse!/2
+    iex:2: (file)
 ```
 
 ## Custom filters
@@ -167,100 +124,121 @@ end
 
 "{{ number | add_one }}"
 |> Solid.parse!()
-|> Solid.render(%{ "number" => 41}, custom_filters: MyCustomFilters)
+|> Solid.render!(%{ "number" => 41}, custom_filters: MyCustomFilters)
 |> IO.puts()
 # 42
 ```
 
-Extra options can be passed as last argument to custom filters if an extra argument is accepted:
+Alternatively, you can pass a function to the `custom_filters` option. This allows
+your filters to access predefined state. An example use-case could be to allow the
+filters to render strings in the user's default locale (or to override it by
+argument).
 
-```elixir
-defmodule MyCustomFilters do
-  def asset_url(path, opts) do
-    opts[:host] <> path
-  end
-end
+``` elixir
+user_locale = "en"
 
-opts = [custom_filters: MyCustomFilters, host: "http://example.com"]
-
-"{{ file_path | asset_url }}"
+"{{ number | format_number }}"
 |> Solid.parse!()
-|> Solid.render(%{ "file_path" => "/styles/app.css"}, opts)
+|> Solid.render!(%{ "number" => 41}, custom_filters: fn
+  "format_number", [num] ->
+    {:ok, Cldr.Number.to_string(num, locale: user_locale)}
+
+  "format_number", [num, locale] ->
+    {:ok, Cldr.Number.to_string(num, locale: locale)}
+
+  _, _ ->
+    :error
+end)
 |> IO.puts()
-# http://example.com/styles/app.css
 ```
+
+The callback must return either `{:ok, value}` or `:error`.
+
+A custom filter that raises `ArgumentError` renders `Liquid error (line N): ` followed by the
+exception's message, and the error is collected. The message is not escaped, so it should not
+include untrusted input.
 
 ## Strict rendering
 
-`Solid.render/3` doesn't raise or return errors unless `strict_variables: true` or `strict_filters: true` are passed as options.
-
-If there are any missing variables/filters `Solid.render/3` returns `{:error, errors, result}` where errors is the list of collected errors and `result` is the rendered template.
+If there are any missing variables/filters and `strict_variables: true` or `strict_filters: true` are passed as options `Solid.render/3` returns `{:error, errors, result}` where errors is the list of collected errors and `result` is the rendered template.
 
 `Solid.render!/3` raises if `strict_variables: true` is passed and there are missing variables.
 `Solid.render!/3` raises if `strict_filters: true` is passed and there are missing filters.
 
 ## Partials
 
-The MG file system callback returns a template string directly. A map of raw
-strings works without a setup step. This example uses the bundled matchers.
+Use `render` for new templates. It renders a partial with the variables you
+pass to it. Solid also supports the deprecated `include` tag for templates
+that need access to the caller's data, assignments and loop variables.
+Both tags use the configured `Solid.FileSystem`.
+
+```liquid
+{% render 'card', product: items[0] %}
+{% include 'header' %}
+{% include snippet_name, label: 'New' with items[0] as product %}
+{% include 'card' for items as product %}
+```
+
+`include` accepts a quoted name or a variable. A `with` binding passes one
+value and a `for` binding renders once per list item. Without `as`, the
+binding uses the last component of the template name. If you implement
+a custom file system, validate dynamic names before reading a partial.
+
+Inside an include, loop variables take precedence over assignments, then
+explicit arguments, then the original input. Use `parent.key` to read the
+caller's input even when `key` is shadowed. Assignments made inside the
+partial stay local. To disable `include`, remove it from `Solid.Tag.default_tags/0`
+and pass the resulting map as the `:tags` option to `Solid.parse/2`.
+
+### In-memory partials
+
+To avoid file reads during rendering, load the sources into a map once.
+If the same templates serve many requests, call `Solid.FileSystem.prepare/1`
+when you build the map. Pass the same parser options to `Solid.FileSystem.prepare/2` if you use a custom grammar. Both `include` and `render` can use it.
 
 ```elixir
-defmodule MyProject.Files do
+defmodule MemoryFileSystem do
   @behaviour Solid.FileSystem
 
   @impl true
-  def read_template_file(name, files) do
-    key = if String.ends_with?(name, ".liquid"), do: name, else: name <> ".liquid"
-    Map.fetch!(files, key)
+  def read_template_file(name, templates) do
+    name = if String.ends_with?(name, ".liquid"), do: name, else: name <> ".liquid"
+
+    case Map.fetch(templates, name) do
+      {:ok, value} -> {:ok, value}
+      :error -> {:error, %Solid.FileSystem.Error{reason: "No such template '#{name}'"}}
+    end
   end
 end
 
-files = %{"card.liquid" => "<h2>{{ title | escape }}</h2>"}
-page = Solid.parse!("{% render 'card', title: name %}")
-opts = [file_system: {MyProject.Files, files}]
-Solid.render!(page, %{"name" => "Tea & coffee"}, opts) |> IO.iodata_to_binary()
-# => "<h2>Tea &amp; coffee</h2>"
+sources = %{"header.liquid" => "<h1>{{ title }}</h1>"}
+templates = Solid.FileSystem.prepare(sources)
+page = Solid.parse!("{% include 'header' %}")
+opts = [file_system: {MemoryFileSystem, templates}]
+Solid.render!(page, %{"title" => "Welcome"}, opts) |> IO.iodata_to_binary()
+# => "<h1>Welcome</h1>"
 ```
 
-Prefer `render` for new templates. It has an isolated scope. The deprecated
-`include` tag also sees caller data, assignments and loop variables. It accepts
-a literal or dynamic name, named arguments, and `with` or `for` bindings.
+The prepared map holds the source and its parse result. Each render still
+uses the current data. Rebuild the map when the templates change. Solid
+reports syntax errors when a partial is used and parses the original source
+if the caller uses different tags or enables filters in conditions.
 
-```liquid
-{% include 'card', title: name %}
-{% include file with product as item %}
-{% include 'row' for products as item %}
-```
-
-For `include`, loop variables and assignments take precedence over arguments.
-Arguments take precedence over the caller's input map. The original inputs are
-available under `parent`. Assignments inside either kind of partial stay local.
-
-MG parsers that register their own `include` still use their own tag when its
-syntax matches. To disable the built-in tag in a custom grammar, pass
-`excluded_tags: [Solid.Tag.Include]` to `use Solid.Parser.Base`.
+You can also pass `sources` directly if you use the templates only once.
 
 ## Caching
 
-The default parser reuses up to 32 distinct partial sources during one render.
-Solid calls `read_template_file/2` for each tag and looks up the returned content,
-so edits take effect on the next read. Rendered data stays local to each call.
-Pass `cache_module: Solid.Caching.NoCache` to turn off this reuse. Custom parsers
-run for each raw partial unless you opt into reuse.
+Both tags call `read_template_file/2` on every invocation. With default
+settings, Solid can reuse the parse result of identical sources within one
+render, including repeated calls in a loop. It retains up to 32 sources
+and clears them at the end of the render. Set
+`cache_module: Solid.Caching.NoCache` to skip this reuse for source strings.
 
-For immutable file maps, `files = Solid.FileSystem.prepare(files)` parses the
-sources once across renders. Use the same callback shown above and prepare a new
-map when the sources change. The bundled tags support prepared files. A custom
-tag that handles strings directly can keep using the raw map. Pass `parser: MyParser` to both `prepare/2` and
-`render/3` when using a custom grammar. Solid falls back to the original source
-if the parser changes. Syntax errors surface when a partial is used.
+To share parsed templates across renders with an external cache, supply an
+adapter implementing `Solid.Caching`. Solid looks up each source in that
+cache even when the file system returns a prepared value.
 
-A `Solid.Caching` adapter can share parsed templates between renders. An explicit
-adapter gets a lookup on every read. The default parser keeps the existing cache
-keys. Other parsers have separate keys to prevent a cached template from enabling
-a tag the active parser excludes.
-
-Here is an example using [Cachex](https://github.com/whitfin/cachex).
+If you want to use for example [Cachex](https://github.com/whitfin/cachex) for that such implemention would look like:
 
 ```elixir
 defmodule CachexCache do
@@ -277,7 +255,7 @@ defmodule CachexCache do
 
   @impl true
   def put(key, value) do
-    case Cachex.put(:your_cache_name, key, value) do
+    case Cachex.put(:my_cache, key, value) do
       {:ok, true} -> :ok
       {:error, error_msg} -> {:error, error_msg}
     end
@@ -286,11 +264,19 @@ end
 
 ```
 
-And then pass it as an option to render `cache_module: CachexCache`.
+Pass `cache_module: CachexCache` to `Solid.render/3` to use the adapter.
 
 ## Using structs in context
 
-In order to pass structs to context you need to implement protocol `Solid.Matcher` for that. That protocol consist of one function `def match(data, keys, opts)`. First argument is struct being provided, second is list of string, which are keys passed after `.` to the struct, and third is the options keyword passed to `Solid.render/3`, allowing matchers to reach data threaded through the render options.
+Implement `Solid.Matcher.match/3` for your structs. The arguments are the current value, the remaining keys and the render options.
+
+For applications that call the protocol directly, `use Solid` installs the bundled protocol implementations and delegates for parsing and rendering. Use `use Solid, delegates: false` for matchers alone, or `use Solid, nomatchers: true` for delegates alone. Register the implementations in one module, before protocol consolidation. If your application defines its own list and map matchers, use the following configuration.
+
+```elixir
+defmodule MyApp.Matchers do
+  use Solid.Matcher.Builtins, except: [:list, :map]
+end
+```
 
 For example:
 
@@ -313,9 +299,7 @@ defmodule User do
 
   defimpl Solid.Matcher do
     def match(user, ["email"], _opts), do: {:ok, user.email}
-
-    def match(user, ["profile" | keys], opts),
-      do: user |> User.load_profile() |> @protocol.match(keys, opts)
+    def match(user, ["profile" | keys], opts), do: user |> User.load_profile() |> @protocol.match(keys, opts)
   end
 end
 
@@ -328,52 +312,68 @@ template |> Solid.parse!() |> Solid.render!(context) |> to_string()
 # => test@example.com: John Doe
 ```
 
-If the `Solid.Matcher` protocol is not enough one can provide their own module like this:
+If the `Solid.Matcher` protocol is not enough one can provide a module like this:
 
 ```elixir
 defmodule MyMatcher do
-  def match(data, keys, opts), do: {:ok, 42}
+  def match(_data, _keys, _opts), do: {:ok, 42}
 end
 
 # ...
-Solid.render(template, %{"number" => 4}, matcher_module: MyMatcher)
+Solid.render!(template, %{"number" => 4}, matcher_module: MyMatcher)
 ```
 
-## Benchmarks
+The matcher is called with a scope and the variable's full path, e.g.
+`match(render_data, ["user", "email"], opts)` for `{{ user.email }}`. Solid looks a name up in `for`
+loop variables, then `assign`ed variables, then the render data. The matcher is asked about loop
+and `assign`ed variables only when the scope holds that name, and about every name in the render
+data, so it can resolve them its own way (e.g. atom keys or computed values).
 
-See the [MG benchmark guide](bench/README.md) to compare raw and prepared
-partials or measure this version against `v0.19.0-mg`.
+`Solid.Matcher` reads `size` and `first` on a map as its size and first entry. A matcher that
+hands the whole render data to `Solid.Matcher` therefore renders an undefined `{{ size }}` as the
+size of the render data, and `{% increment size %}` starts counting from it, since
+`increment`/`decrement` counters are kept alongside the render data. To avoid that, look the root
+name up yourself and hand only the rest of the path to `Solid.Matcher`:
+
+```elixir
+defmodule RootLookupMatcher do
+  def match(data, [root | keys], opts) when is_map(data) and not is_struct(data) do
+    case Map.fetch(data, root) do
+      {:ok, value} -> Solid.Matcher.match(value, keys, opts)
+      :error -> {:error, :not_found}
+    end
+  end
+
+  def match(data, keys, opts), do: Solid.Matcher.match(data, keys, opts)
+end
+```
+
+## Sigil Support
+
+Solid provides a `~LIQUID` sigil for validating and compiling templates at compile time:
+
+```elixir
+import Solid.Sigil
+
+# Validates syntax at compile time
+template = ~LIQUID"""
+Hello, {{ name }}!
+"""
+
+# Use the compiled template
+Solid.render!(template, %{"name" => "World"})
+```
+
+The sigil will raise helpful CompileError messages with line numbers and context when templates contain syntax errors.
+Experimental VSCode syntax highlighting is available with the [Liquid Sigil](https://marketplace.visualstudio.com/items?itemName=JakubSkalecki.liquid-sigil) extension.
 
 ## Contributing
 
-When adding new functionality or fixing bugs consider adding a new test case here inside `test/cases`. These cases are tested against the Ruby gem so we can try to stay as close as possible to the original implementation.
-
-## TODO
-
-- [x] Integration tests using Liquid gem to build fixtures; [#3](https://github.com/edgurgel/solid/pull/3)
-- [x] All the standard filters [#8](https://github.com/edgurgel/solid/issues/8)
-- [x] Support to custom filters [#11](https://github.com/edgurgel/solid/issues/11)
-- [x] Tags (if, case, unless, etc)
-  - [x] `for`
-    - [x] `else`
-    - [x] `break`
-    - [x] `continue`
-    - [x] `limit`
-    - [x] `offset`
-    - [x] Range (3..5)
-    - [x] `reversed`
-    - [x] `forloop` object
-  - [x] `raw` [#18](https://github.com/edgurgel/solid/issues/18)
-  - [x] `cycle` [#17](https://github.com/edgurgel/solid/issues/17)
-  - [x] `capture` [#19](https://github.com/edgurgel/solid/issues/19)
-  - [x] `increment` [#16](https://github.com/edgurgel/solid/issues/16)
-  - [x] `decrement` [#16](https://github.com/edgurgel/solid/issues/16)
-- [x] Boolean operators [#2](https://github.com/edgurgel/solid/pull/2)
-- [x] Whitespace control [#10](https://github.com/edgurgel/solid/issues/10)
+When adding new functionality or fixing bugs consider adding a new test case here inside `test/solid/integration/scenarios`. These scenarios are tested against the Ruby gem so we can try to stay as close as possible to the original implementation.
 
 ## Copyright and License
 
-Copyright (c) 2016-2022 Eduardo Gurgel Pinho
+Copyright (c) 2016-2025 Eduardo Gurgel Pinho
 
 This work is free. You can redistribute it and/or modify it under the
 terms of the MIT License. See the [LICENSE.md](./LICENSE.md) file for more details.

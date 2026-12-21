@@ -13,13 +13,18 @@ defmodule Solid.Parser.Argument do
     |> reduce({Enum, :join, []})
   end
 
-  def argument, do: choice([Literal.value(), Variable.field()])
+  # Reuse the generated functions. Embedding the full grammar in each
+  # object, argument and filter also duplicates it in every custom parser.
+  defcombinator(:field, Variable.field())
+  defcombinator(:argument, choice([Literal.value(), parsec(:field)]))
+
+  def argument, do: parsec({__MODULE__, :argument})
 
   def named_argument() do
     argument_name()
     |> ignore(string(":"))
     |> ignore(space())
-    |> choice([Literal.value(), Variable.field()])
+    |> concat(argument())
   end
 
   def positional_arguments() do
@@ -46,7 +51,7 @@ defmodule Solid.Parser.Argument do
   def with_parameter() do
     ignore(string("with"))
     |> ignore(space())
-    |> concat(Variable.field())
+    |> concat(parsec({__MODULE__, :field}))
     |> ignore(space())
     |> ignore(string("as"))
     |> ignore(space())

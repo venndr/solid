@@ -1,0 +1,31 @@
+{"products": [
+  {
+    "title": "glass",
+    "type": "kitchen"
+  },
+  {
+    "title": "pan",
+    "type": "kitchen"
+  },
+  {
+    "title": "vase",
+    "type": "livingroom"
+  }
+],
+  "var_true": true,
+  "var_false": false,
+  "var_nil": null,
+  "var_number": 5,
+  "var_float": 1.5,
+  "var_empty_string": "",
+  "var_string": "hello",
+  "var_empty_array": [],
+  "var_empty_hash": {},
+  "var_hash": { "a": 1, "b": 2 },
+  "var_list_negative": [-1],
+  "var_list_code_point": [50],
+  "var_list_text": ["2"],
+  "var_text": "abc",
+  "var_text_digits": "2abc",
+  "var_float_negative": -1.5
+}

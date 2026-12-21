@@ -1,0 +1,5 @@
+{
+  "site_name": "Acme",
+  "snippet": "card",
+  "items": [{"title": "Tea"}, {"title": "Coffee"}]
+}

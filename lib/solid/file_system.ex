@@ -1,6 +1,6 @@
 defmodule Solid.FileSystem do
   @moduledoc """
-  A Solid file system is a way to let your templates retrieve other templates for use with the `render` and `include` tags.
+  A file system retrieves partials for the `render` and `include` tags.
 
   You can implement a module that retrieve templates from the database, from the file system using a different path structure, you can provide them as hard-coded inline strings, or any manner that you see fit.
 
@@ -10,7 +10,7 @@ defmodule Solid.FileSystem do
 
   ```elixir
   file_system = Solid.LocalFileSystem.new(template_path)
-  text = Solid.render(template, %{}, file_system: {Solid.LocalFileSystem, file_system})
+  text = Solid.render!(template, %{}, file_system: {Solid.LocalFileSystem, file_system})
   ```
 
   This will render the template with a LocalFileSystem implementation rooted at 'template_path'.
@@ -18,44 +18,82 @@ defmodule Solid.FileSystem do
 
   defmodule Prepared do
     @moduledoc false
-    @enforce_keys [:source, :parser, :result]
-    defstruct [:source, :parser, :result]
+    @enforce_keys [:source, :parsed, :result]
+    defstruct [:source, :parsed, :result, :parser, :grammar]
   end
 
-  @opaque prepared :: %Prepared{source: binary(), parser: module(), result: term()}
+  @opaque prepared :: %Prepared{source: binary(), parsed: term(), result: term()}
 
   @callback read_template_file(binary(), options :: any()) ::
-              String.t() | prepared() | no_return()
+              String.t() | prepared() | {:ok, String.t() | prepared()} | {:error, Exception.t()}
+
+  @doc false
+  def read(module, name, instance) do
+    case module.read_template_file(name, instance) do
+      source when is_binary(source) or is_struct(source, Prepared) -> {:ok, source}
+      result -> result
+    end
+  rescue
+    error in Solid.FileSystem.Error -> {:error, error}
+  end
 
   @doc """
-  Prepare a map of sources once, for use by a memory-backed file system.
+  Prepare a map of partial sources once for an in-memory file system.
 
-  Return the value directly from read_template_file/2, just as for source
-  strings. Pass the same parser option as at render time. If the parser
-  changes, Solid uses the original source. Invalid templates report their
-  parse errors only when used.
+  Use the result in place of the source map. The file system may return
+  either the prepared value or `{:ok, value}`. Pass the same parser and tag
+  options used for rendering. A different grammar uses the original source.
+  Parse errors are only reported when the partial is used.
   """
   @spec prepare(%{binary() => binary()}, keyword()) :: %{binary() => prepared()}
-  def prepare(sources, opts \\ []) do
-    parser = Keyword.get(opts, :parser, Solid.Parser)
+  def prepare(templates, opts \\ []) do
+    grammar = grammar(opts)
+    parser = opts[:parser] || Solid.Parser
 
-    Map.new(sources, fn {name, source} ->
-      {name, %Prepared{source: source, parser: parser, result: Solid.parse(source, opts)}}
+    Map.new(templates, fn {name, source} ->
+      parsed = Solid.parse(source, opts)
+
+      result =
+        with nil <- grammar,
+             {:ok, template} <- parsed do
+          {:ok, Solid.RenderPlan.partial(template)}
+        else
+          _ -> parsed
+        end
+
+      {name,
+       %Prepared{source: source, parser: parser, grammar: grammar, parsed: parsed, result: result}}
     end)
   end
 
+  # Only the default grammar may use an inlined render plan. Reuse an
+  # ordinary parsed template if the caller specified the same grammar.
+  @doc false
+  def grammar(opts) do
+    parser = opts[:parser] || Solid.Parser
+    tags = opts[:tags] || Solid.Tag.default_tags()
+    conditionals = Keyword.get(opts, :filters_in_conditional_tags, true)
+
+    cond do
+      tags != Solid.Tag.default_tags() or conditionals != true -> {parser, tags, conditionals}
+      parser != Solid.Parser -> parser
+      true -> nil
+    end
+  end
+
   defmodule Error do
-    defexception [:reason]
+    @type t :: %__MODULE__{}
+    defexception [:reason, :loc]
 
     @impl true
-    def message(%{reason: reason}) when is_binary(reason), do: reason
-    def message(%{reason: reason}), do: inspect(reason)
+    def message(%__MODULE__{reason: reason}) when is_binary(reason), do: reason
+    def message(%__MODULE__{reason: reason}), do: inspect(reason)
   end
 end
 
 defmodule Solid.BlankFileSystem do
   @moduledoc """
-  Default file system that raise error on call
+  The default file system rejects all partials.
   """
   @behaviour Solid.FileSystem
 
@@ -106,17 +144,23 @@ defmodule Solid.LocalFileSystem do
 
   @impl true
   def read_template_file(template_path, file_system) do
-    full_path = full_path(template_path, file_system)
+    path = full_path(template_path, file_system)
 
-    if File.exists?(full_path) do
-      File.read!(full_path)
-    else
-      raise Solid.FileSystem.Error, reason: "No such template '#{template_path}'"
+    case File.read(path) do
+      {:ok, source} ->
+        source
+
+      {:error, reason} ->
+        if File.exists?(path) do
+          raise File.Error, reason: reason, action: "read file", path: path
+        else
+          raise Solid.FileSystem.Error, reason: "No such template '#{template_path}'"
+        end
     end
   end
 
   def full_path(template_path, file_system) do
-    if String.match?(template_path, Regex.compile!("^[^./][a-zA-Z0-9_/-]+$")) do
+    if String.match?(template_path, ~r{^[^./][a-zA-Z0-9_/-]+$}) do
       template_name = String.replace(file_system.pattern, "%s", Path.basename(template_path))
 
       full_path =

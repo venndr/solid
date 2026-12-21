@@ -1,4 +1,4 @@
-defmodule Solid.RenderPlanTest do
+defmodule Solid.MGRenderPlanTest do
   use ExUnit.Case, async: true
   import Solid.Sigil
 

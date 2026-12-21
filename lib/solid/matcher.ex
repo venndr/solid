@@ -7,7 +7,7 @@ defprotocol Solid.Matcher do
   matchers can reach data threaded through them (e.g. the full rendering
   context) without resorting to out-of-band lookups.
   """
-  def match(_, _, _opts)
+  def match(_, _, opts)
 end
 
 defmodule Solid.Matcher.Builtins do
@@ -46,109 +46,169 @@ defmodule Solid.Matcher.Builtins do
       |> Keyword.get(:only, @all_matchers)
       |> Enum.reject(fn m -> m in excluded end)
 
-    quote do
-      if :list in unquote(included) do
-        defimpl Solid.Matcher, for: List do
-          def match(data, [], _opts), do: {:ok, data}
+    for {name, type} <- [
+          any: Any,
+          atom: Atom,
+          string: BitString,
+          string: String,
+          list: List,
+          map: Map,
+          tuple: Tuple
+        ],
+        name in included do
+      target = Module.concat(Solid.Matcher.Default, if(type == String, do: BitString, else: type))
 
-          def match(data, ["size" | tail], opts),
-            do: data |> Enum.count() |> @protocol.match(tail, opts)
-
-          def match(data, [key | keys], opts) when is_integer(key) do
-            case Enum.fetch(data, key) do
-              {:ok, value} -> @protocol.match(value, keys, opts)
-              _ -> {:error, :not_found}
-            end
-          end
-        end
-      end
-
-      if :map in unquote(included) do
-        defimpl Solid.Matcher, for: Map do
-          # Let the renderer distinguish this implementation from a replacement
-          # installed by an application with `except: [:map]`.
+      quote do
+        defimpl Solid.Matcher, for: unquote(type) do
           @doc false
           def __solid_builtin__, do: true
-
-          def match(data, [], _opts) do
-            {:ok, data}
-          end
-
-          def match(data, ["size" | tail], opts),
-            do: data |> Map.get("size", map_size(data)) |> @protocol.match(tail, opts)
-
-          def match(data, [head | []], _opts) do
-            case Map.fetch(data, head) do
-              {:ok, value} -> {:ok, value}
-              _ -> {:error, :not_found}
-            end
-          end
-
-          def match(data, [head | tail], opts) do
-            case Map.fetch(data, head) do
-              {:ok, value} -> @protocol.match(value, tail, opts)
-              _ -> {:error, :not_found}
-            end
-          end
-        end
-      end
-
-      if :string in unquote(included) do
-        defimpl Solid.Matcher, for: [BitString, String] do
-          def match(current, [], _opts), do: {:ok, current}
-
-          def match(data, ["size" | tail], opts),
-            do: data |> Solid.StringHelper.grapheme_length() |> @protocol.match(tail, opts)
-
-          def match(_data, [i | _], _opts) when is_integer(i) do
-            {:error, :not_found}
-          end
-
-          def match(_data, [i | _], _opts) when is_binary(i) do
-            {:error, :not_found}
-          end
-        end
-      end
-
-      if :tuple in unquote(included) do
-        defimpl Solid.Matcher, for: Tuple do
-          def match(data, [], _opts), do: {:ok, data}
-
-          def match(data, ["size"], _opts) do
-            {:ok, tuple_size(data)}
-          end
-
-          def match(data, [key | keys], opts) when is_integer(key) do
-            try do
-              elem(data, key)
-              |> @protocol.match(keys, opts)
-            rescue
-              ArgumentError -> {:error, :not_found}
-            end
-          end
-        end
-      end
-
-      if :atom in unquote(included) do
-        defimpl Solid.Matcher, for: Atom do
-          def match(current, [], _opts) when is_nil(current), do: {:ok, nil}
-          def match(data, [], _opts), do: {:ok, data}
-          def match(nil, _, _opts), do: {:error, :not_found}
-
-          @doc """
-          Matches all remaining cases
-          """
-          def match(_current, [key], _opts) when is_binary(key), do: {:error, :not_found}
-        end
-      end
-
-      if :any in unquote(included) do
-        defimpl Solid.Matcher, for: Any do
-          def match(data, [], _opts), do: {:ok, data}
-
-          def match(d, s, _opts), do: {:error, :not_found}
+          defdelegate match(value, path, opts), to: unquote(target)
         end
       end
     end
   end
+
+  # Do not define implementations in the dependency. The host can replace
+  # even Map or List before protocol consolidation. A standalone Solid call
+  # can still render ordinary data without installing global implementations.
+  @doc false
+  def lookup(data, keys, opts) do
+    resolve(Solid.Matcher.impl_for(data) || default(data), data, keys, opts)
+  end
+
+  @doc false
+  def resolve(Solid.Matcher, data, keys, opts), do: lookup(data, keys, opts)
+
+  def resolve(module, data, keys, opts) do
+    cond do
+      function_exported?(module, :match, 3) or
+          (Code.ensure_loaded?(module) and function_exported?(module, :match, 3)) ->
+        module.match(data, keys, opts)
+
+      # An unconsolidated fallback protocol can return the Any module's
+      # name even when an application has not installed that implementation.
+      module == Solid.Matcher.Any ->
+        default(data).match(data, keys, opts)
+
+      true ->
+        module.match(data, keys)
+    end
+  end
+
+  @doc false
+  def builtin?(value), do: builtin?(Solid.Matcher.impl_for(value), value)
+
+  @doc false
+  def builtin?(nil, _value), do: true
+
+  def builtin?(impl, value),
+    do: impl == builtin(value) and function_exported?(impl, :__solid_builtin__, 0)
+
+  for {type, guard} <- [
+        {List, :is_list},
+        {BitString, :is_bitstring},
+        {Tuple, :is_tuple},
+        {Atom, :is_atom}
+      ] do
+    defp builtin(value) when unquote(guard)(value),
+      do: unquote(Module.concat(Solid.Matcher, type))
+
+    defp default(value) when unquote(guard)(value),
+      do: unquote(Module.concat(Solid.Matcher.Default, type))
+  end
+
+  defp builtin(value) when is_map(value) and not is_struct(value), do: Solid.Matcher.Map
+  defp builtin(_), do: Solid.Matcher.Any
+  defp default(value) when is_map(value) and not is_struct(value), do: Solid.Matcher.Default.Map
+  defp default(_), do: Solid.Matcher.Default.Any
+end
+
+defmodule Solid.Matcher.Default.Any do
+  @moduledoc false
+  def match(data, [], _), do: {:ok, data}
+  def match(%{__struct__: module}, _, _), do: {:error, {:protocol_not_implemented, module}}
+  def match(_, _, _), do: {:error, :not_found}
+end
+
+defmodule Solid.Matcher.Default.List do
+  @moduledoc false
+  import Solid.Matcher.Builtins, only: [lookup: 3]
+  def match(data, [], _), do: {:ok, data}
+  def match(data, ["first" | keys], opts), do: lookup(List.first(data), keys, opts)
+  def match(data, ["last" | keys], opts), do: lookup(List.last(data), keys, opts)
+  def match(data, ["size" | keys], opts), do: lookup(length(data), keys, opts)
+
+  def match(data, [key | keys], opts) when is_integer(key) do
+    case Enum.fetch(data, key) do
+      {:ok, value} -> lookup(value, keys, opts)
+      _ -> {:error, :not_found}
+    end
+  end
+
+  def match(_, _, _), do: {:error, :not_found}
+end
+
+defmodule Solid.Matcher.Default.Map do
+  @moduledoc false
+  import Solid.Matcher.Builtins, only: [lookup: 3]
+  def match(data, [], _), do: {:ok, data}
+
+  def match(data, [key | keys], opts) do
+    case data do
+      %{^key => value} when is_map(value) and not is_struct(value) ->
+        match(value, keys, opts)
+
+      %{^key => value} ->
+        lookup(value, keys, opts)
+
+      _ when key == "first" ->
+        lookup(first_pair(data), keys, opts)
+
+      _ when key == "size" ->
+        lookup(map_size(data), keys, opts)
+
+      _ ->
+        {:error, :not_found}
+    end
+  end
+
+  defp first_pair(data) do
+    case Enum.take(data, 1) do
+      [{key, value}] -> [key, value]
+      [] -> nil
+    end
+  end
+end
+
+defmodule Solid.Matcher.Default.BitString do
+  @moduledoc false
+  import Solid.Matcher.Builtins, only: [lookup: 3]
+  def match(data, [], _), do: {:ok, data}
+
+  def match(data, ["size" | keys], opts),
+    do: lookup(Solid.StringHelper.grapheme_length(data), keys, opts)
+
+  def match(data, ["first" | keys], opts), do: lookup(String.first(data) || "", keys, opts)
+  def match(data, ["last" | keys], opts), do: lookup(String.last(data) || "", keys, opts)
+  def match(_, _, _), do: {:error, :not_found}
+end
+
+defmodule Solid.Matcher.Default.Atom do
+  @moduledoc false
+  def match(data, [], _), do: {:ok, data}
+  def match(_, _, _), do: {:error, :not_found}
+end
+
+defmodule Solid.Matcher.Default.Tuple do
+  @moduledoc false
+  def match(data, [], _), do: {:ok, data}
+  def match(data, ["size"], _), do: {:ok, tuple_size(data)}
+  def match(data, ["first" | keys], opts), do: match(data, [0 | keys], opts)
+  def match(data, ["last" | keys], opts), do: match(data, [tuple_size(data) - 1 | keys], opts)
+
+  def match(data, [key | keys], opts)
+      when is_integer(key) and key >= 0 and key < tuple_size(data),
+      do: Solid.Matcher.Builtins.lookup(elem(data, key), keys, opts)
+
+  def match(_, _, _), do: {:error, :not_found}
 end

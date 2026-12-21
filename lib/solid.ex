@@ -1,4 +1,11 @@
 defmodule Solid do
+  @moduledoc """
+  Solid is an implementation in Elixir of the [Liquid](https://shopify.github.io/liquid/) template language with
+  strict parsing.
+  """
+
+  alias Solid.{Context, Parser, Renderer, RenderPlan}
+
   @doc """
   It sets up Solid with built-in matchers for basic types and creates local delegates to `render`,
   `render!`, `parse`, and `parse!` in your wrapper module.
@@ -34,46 +41,96 @@ defmodule Solid do
       end
 
       if :render in unquote(delegates) do
-        defdelegate render, to: Solid
+        defdelegate render(template, values, options \\ []), to: Solid
       end
 
       if :render! in unquote(delegates) do
-        defdelegate render!, to: Solid
+        defdelegate render!(template, values, options \\ []), to: Solid
       end
 
       if :parse in unquote(delegates) do
-        defdelegate parse, to: Solid
+        defdelegate parse(text, options \\ []), to: Solid
       end
 
       if :parse! in unquote(delegates) do
-        defdelegate parse!, to: Solid
+        defdelegate parse!(text, options \\ []), to: Solid
       end
     end
   end
 
-  @moduledoc """
-  Main module to interact with Solid
-  """
-  alias Solid.{Context, Partial, Renderer, RenderPlan}
-
-  @type errors :: Exception.t()
+  @type errors :: [error]
+  @type error ::
+          Solid.UndefinedVariableError.t()
+          | Solid.MatcherNotImplementedError.t()
+          | Solid.UndefinedFilterError.t()
+          | Solid.ArgumentError.t()
+          | Solid.WrongFilterArityError.t()
+          | Solid.FileSystem.Error.t()
+          | Solid.TemplateError.t()
 
   defmodule Template do
+    @moduledoc """
+    A compiled template returned by `Solid.parse/2` or `Solid.parse!/2`.
+
+    Reuse the template with different data and options in `Solid.render/3`.
+    Treat its fields as internal and parse the source again if it changes.
+    """
+
     @type rendered_data :: {:text, iodata()} | {:object, keyword()} | {:tag, list()}
-    @type t :: %__MODULE__{parsed_template: list(rendered_data()), plan: list() | nil}
+    @type t :: %__MODULE__{
+            parsed_template: Parser.parse_tree(),
+            plan: RenderPlan.t() | nil,
+            parser: module() | nil,
+            tags: %{String.t() => module}
+          }
 
     @enforce_keys [:parsed_template]
-    defstruct [:parsed_template, :plan]
+    defstruct [:parsed_template, :plan, :parser, tags: Solid.Tag.default_tags()]
 
     @doc false
-    def new(entries), do: %__MODULE__{parsed_template: entries, plan: RenderPlan.compile(entries)}
+    def new(entries), do: %__MODULE__{parsed_template: entries}
+  end
+
+  defmodule RenderError do
+    @type t :: %__MODULE__{message: binary, errors: Solid.errors(), result: IO.chardata()}
+    defexception [:message, :errors, :result]
+
+    @impl true
+    def message(%{message: message}) when is_binary(message), do: message
+
+    def message(exception) do
+      message = "#{length(exception.errors)} error(s) found while rendering"
+
+      errors =
+        exception.errors
+        |> Enum.map(&Exception.message/1)
+        |> Enum.join("\n")
+
+      message <> "\n" <> errors
+    end
+  end
+
+  defmodule ParserError do
+    @type t :: %__MODULE__{
+            reason: binary,
+            meta: %{line: pos_integer, column: pos_integer},
+            text: binary
+          }
+    defexception [:reason, :meta, :text]
+
+    @impl true
+    def message(%{text: text, reason: reason, meta: %{line: line, column: column}}) do
+      line_size = String.length(to_string(line))
+      "#{reason}\n#{line}: #{text}\n#{String.pad_leading("^", column + line_size + 2)}"
+    end
   end
 
   defmodule TemplateError do
-    defexception [:message, :line, :reason, :header]
+    @type t :: %__MODULE__{errors: [ParserError.t()]}
+    defexception [:message, :line, :reason, :header, errors: []]
 
     @impl true
-    def exception([reason, line, header]) do
+    def exception([reason, line, header]) when is_tuple(line) do
       %__MODULE__{
         message: "Reason: #{reason}, line: #{elem(line, 0)}, header: #{header}",
         reason: reason,
@@ -81,14 +138,25 @@ defmodule Solid do
         header: header
       }
     end
-  end
 
-  defmodule RenderError do
-    defexception [:message, :errors, :result]
+    def exception(opts), do: struct!(__MODULE__, opts)
 
     @impl true
-    def message(exception) do
-      "#{length(exception.errors)} error(s) found while rendering"
+    def message(%{errors: [_ | _] = errors}),
+      do: Enum.map_join(errors, "\n", &Exception.message/1)
+
+    def message(%{message: message}), do: message
+  end
+
+  @doc """
+  It generates the compiled template
+
+  This function returns the compiled template or raises an error. Same options as `parse/2`
+  """
+  def parse!(text, opts \\ []) do
+    case parse(text, opts) do
+      {:ok, template} -> template
+      {:error, template_error} -> raise template_error
     end
   end
 
@@ -99,99 +167,259 @@ defmodule Solid do
 
   # Options
 
-  * `parser` - a custom parser module can be passed. See `Solid.Tag` for more information
+  - `parser` - A custom MG parser, usually built with `Solid.Parser.Base`.
+  - `tags` - Override tags allowed during compilation. See `Solid.Tag.default_tags/0` for more information on the default set of tags
+  - `filters_in_conditional_tags` - If `true`, enables filters inside `if`, `elsif`, and `unless` conditions (e.g. `{% if items | size > 0 %}`). Enabled by default for MG compatibility. Set to `false` to use the upstream grammar. This diverges from the original Liquid specification which does not support filters in conditional tags.
 
   """
-  @spec parse(String.t(), Keyword.t()) :: {:ok, %Template{}} | {:error, %TemplateError{}}
+  @spec parse(binary, keyword) :: {:ok, Template.t()} | {:error, TemplateError.t()}
   def parse(text, opts \\ []) do
-    parser = Keyword.get(opts, :parser, Solid.Parser)
+    case Keyword.get(opts, :parser) do
+      nil ->
+        compile_template(text, opts, nil)
 
+      Parser ->
+        compile_template(text, opts, nil)
+
+      Parser.Legacy ->
+        legacy_template(text, Parser.Legacy)
+
+      parser ->
+        if Code.ensure_loaded?(parser) and function_exported?(parser, :__solid_excluded__, 0) do
+          compile_template(text, opts, parser)
+        else
+          legacy_template(text, parser)
+        end
+    end
+  end
+
+  # Standalone NimbleParsec parsers return the original keyword tree.
+  defp legacy_template(text, parser) do
     case parser.parse(text) do
-      {:ok, result, _, _, _, _} ->
-        {:ok, Template.new(result)}
+      {:ok, tree, _, _, _, _} ->
+        source = if parser != Parser.Legacy, do: parser
+        {:ok, %Template{parsed_template: tree, parser: source}}
 
       {:error, reason, _, _, line, _} ->
         {:error, TemplateError.exception([reason, line, String.slice(text, 0..20)])}
     end
   end
 
-  @doc """
-  It generates the compiled template
-
-  This function returns the compiled template or raises an error. Same options as `parse/2`
-  """
-  @spec parse!(String.t(), Keyword.t()) :: Template.t() | no_return
-  def parse!(text, opts \\ []) do
-    case parse(text, opts) do
-      {:ok, template} -> template
-      {:error, template_error} -> raise template_error
+  defp compile_template(text, opts, parser) do
+    with {:ok, parse_tree} <- Parser.parse_template(text, opts) do
+      tags = Keyword.get(opts, :tags, Solid.Tag.default_tags())
+      plan = if tags == Solid.Tag.default_tags(), do: RenderPlan.compile(parse_tree)
+      {:ok, %Template{parsed_template: parse_tree, plan: plan, tags: tags, parser: parser}}
+    else
+      {:error, errors} -> {:error, template_error(text, errors)}
     end
   end
 
-  @doc """
-  It returns the rendered template or it raises an exception
-  with the accumulated errors and a partial result
+  @doc false
+  def template_error(text, errors) do
+    lines = String.splitter(text, "\n")
 
-  See `render/3` for more details
-  """
-  @spec render!(Solid.Template.t(), map, Keyword.t()) :: iolist
-  def render!(%Template{} = template, hash, options \\ []) do
-    case render(template, hash, options) do
-      {:ok, result} ->
-        result
+    errors =
+      Enum.map(errors, fn {reason, meta} ->
+        %ParserError{text: Enum.at(lines, meta[:line] - 1), reason: reason, meta: meta}
+      end)
 
-      {:error, errors, result} ->
-        raise RenderError, errors: errors, result: result
-    end
+    [%{reason: reason, meta: %{line: line}} | _] = errors
+    header = String.slice(text, 0..20)
+
+    start =
+      text
+      |> String.splitter("\n")
+      |> Enum.take(line - 1)
+      |> Enum.reduce(0, &(byte_size(&1) + 1 + &2))
+
+    error = TemplateError.exception([reason, {line, start}, header])
+    %{error | errors: errors}
   end
 
   @doc """
   It renders the compiled template using a map with vars
 
+  Same options as `render/3`
+  """
+  @spec render!(Template.t(), map, keyword) :: IO.chardata() | no_return
+  def render!(%Template{} = template, hash, options \\ []) do
+    case render_template(template, hash, options, :mg) do
+      {:ok, result, []} -> result
+      {:ok, result, errors} -> raise_render(errors, result)
+      {:error, errors, result} -> raise_render(errors, result)
+    end
+  end
+
+  defp raise_render(errors, result) do
+    message = Exception.message(%RenderError{errors: errors, result: result})
+    raise RenderError, message: message, errors: Enum.map(errors, &legacy_error/1), result: result
+  end
+
+  @doc """
+  Renders a template with the MG API. Returns `{:ok, output}` or
+  `{:error, errors, partial_output}`. Use `IO.chardata_to_string/1` if the
+  output includes Unicode code points from a legacy `raw` block.
+
   ## Options
 
-  - `file_system`: a tuple of {FileSystemModule, options}. If this option is not specified, `Solid` uses `Solid.BlankFileSystem` which raises an error when `render` or `include` is used. `Solid.LocalFileSystem` can be used or a custom module may be implemented. See `Solid.FileSystem` for more details.
+  - `file_system`: a tuple of {FileSystemModule, options} for the `render` and legacy `include` tags. The default `Solid.BlankFileSystem` returns an error. Use `Solid.LocalFileSystem` or implement `Solid.FileSystem` to supply partials.
 
-  - `cache_module`: a `Solid.Caching` adapter for partials. By default, the built-in parser reuses up to 32 sources within one render. Pass `Solid.Caching.NoCache` to disable reuse.
+  - `cache_module`: a `Solid.Caching` adapter for parsed partials. By default, identical
+    sources can share a parse result within a render. Pass `Solid.Caching.NoCache` to
+    parse each returned source string separately. For an in-memory file system,
+    see `Solid.FileSystem.prepare/1`.
 
-  - `custom_filters`: a module name where additional filters are defined. The base filters (those from `Solid.Filter`) still can be used, however, custom filters always take precedence.
+  - `custom_filters`: a module name where additional filters are defined. The base filters (those from `Solid.StandardFilter`) still can be used, however, custom filters always take precedence. May also be a function that receives the filter name and the arguments and must return `{:ok, term} | :error`.
 
   - `strict_variables`: if `true`, it collects an error when a variable is referenced in the template, but not given in the map
 
   - `strict_filters`: if `true`, it collects an error when a filter is referenced in the template, but not built-in or provided via `custom_filters`
 
-  - `matcher_module`: a module to replace `Solid.Matcher` when resolving variables.
+  - `matcher_module`: a module to replace `Solid.Matcher` when resolving variables. It is called
+  with the scope a variable is looked up in and the variable's full path. It is asked about a loop
+  or `assign`ed variable only when that scope holds the name, and about every name in the render
+  data. See the README for an example.
 
   ## Example
 
-      fs = Solid.LocalFileSystem.new("/path/to/template/dir/")
-      Solid.render(template, vars, [file_system: {Solid.LocalFileSystem, fs}])
+  fs = Solid.LocalFileSystem.new("/path/to/template/dir/")
+  Solid.render(template, vars, [file_system: {Solid.LocalFileSystem, fs}])
   """
+  @spec render(Template.t(), map | Context.t(), keyword) ::
+          {:ok, IO.chardata()} | {:error, errors, IO.chardata()}
+  @spec render(Parser.parse_tree(), Context.t(), keyword) :: {iolist, Context.t()}
   def render(template_or_text, values, options \\ [])
 
-  @spec render(%Template{}, map, Keyword.t()) :: {:ok, iolist} | {:error, list(errors), iolist}
-  @spec render(list, %Context{}, Keyword.t()) :: {iolist, %Context{}}
-  def render(%Template{} = template, hash, options) do
-    matcher_module = Keyword.get(options, :matcher_module, Solid.Matcher)
-
-    context = %Context{
-      counter_vars: hash,
-      matcher_module: matcher_module,
-      partials: Partial.init(options)
-    }
-
-    {result, context} = Renderer.template(template, context, options)
-    process_result(result, context)
+  def render(%Template{} = template, data, options) do
+    case render_template(template, data, options, :mg) do
+      {:ok, result, []} -> {:ok, result}
+      {:ok, result, errors} -> {:error, Enum.map(errors, &legacy_error/1), result}
+      {:error, errors, result} -> {:error, Enum.map(errors, &legacy_error/1), result}
+    end
   end
 
-  def render(text, context = %Context{}, options), do: Renderer.render(text, context, options)
+  def render(entries, %Context{} = context, options) do
+    {output, inner} = Renderer.render(List.wrap(entries), %{context | render_mode: :mg}, options)
+    {output, %{inner | render_mode: context.render_mode}}
+  end
 
-  defp process_result(result, context) do
-    if context.errors == [] do
-      {:ok, result}
-    else
-      # Errors are accumulated by prepending to the errors list
-      {:error, Enum.reverse(context.errors), result}
+  # The original exceptions contained only the name. The diagnostic API
+  # retains source locations and the full expression from the upstream parser.
+  defp legacy_error(%Solid.UndefinedVariableError{variable: key}),
+    do: %Solid.UndefinedVariableError{variable: key}
+
+  defp legacy_error(%Solid.UndefinedFilterError{filter: name}),
+    do: %Solid.UndefinedFilterError{filter: name}
+
+  defp legacy_error(error), do: error
+
+  @doc """
+  Renders with upstream diagnostics. Returns {:ok, output, errors} in
+  permissive mode or {:error, errors, output} for strict failures.
+  """
+  @spec render_with_errors(Template.t(), map, keyword) ::
+          {:ok, result :: iolist, errors} | {:error, errors, partial_result :: iolist}
+  @spec render_with_errors(Parser.parse_tree(), Context.t(), keyword) :: {iolist, Context.t()}
+  def render_with_errors(template_or_text, values, options \\ [])
+
+  def render_with_errors(%Template{} = template, data, options),
+    do: render_template(template, data, options, :liquid)
+
+  def render_with_errors(text, context = %Context{}, options) do
+    Renderer.render(List.wrap(text), context, options)
+  end
+
+  @doc false
+  def render_template(
+        %Template{parsed_template: [%Solid.Text{text: text}]},
+        values,
+        _options,
+        mode
+      )
+      when not is_struct(values, Context) or values.errors == [] do
+    {:ok, [Renderer.text(text, mode)], []}
+  end
+
+  def render_template(%Template{} = template, data, options, render_mode) do
+    tags = Map.get(template, :tags, Solid.Tag.default_tags())
+
+    options =
+      case Map.get(template, :parser) do
+        nil -> options
+        parser -> Keyword.put_new(options, :parser, parser)
+      end
+
+    {matcher, options} = render_options(options)
+
+    context =
+      case data do
+        %Context{} ->
+          %{
+            data
+            | matcher_module: matcher,
+              matcher_options: options,
+              tags: tags,
+              partials: nil,
+              render_mode: render_mode
+          }
+
+        _ ->
+          %Context{
+            counter_vars: data,
+            render_mode: render_mode,
+            matcher_module: matcher,
+            matcher_options: options,
+            tags: tags
+          }
+      end
+
+    {entries, context} = RenderPlan.select(template, context, options)
+    {result, context} = Renderer.render(entries, context, options)
+
+    process_result(result, context, options)
+  catch
+    {exp, result, context} when exp in [:break_exp, :continue_exp] ->
+      process_result(result, context, options)
+  end
+
+  # Resolve the caller's options once, including for any nested partials.
+  defp render_options([]), do: {Solid.Matcher, default_filters([])}
+  defp render_options([{:file_system, _}] = opts), do: {Solid.Matcher, default_filters(opts)}
+
+  defp render_options(opts) do
+    matcher = Keyword.get(opts, :matcher_module, Solid.Matcher)
+    {matcher, if(Keyword.has_key?(opts, :custom_filters), do: opts, else: default_filters(opts))}
+  end
+
+  defp default_filters(opts) do
+    case Application.get_env(:solid, :custom_filters) do
+      nil -> opts
+      custom -> [{:custom_filters, custom} | opts]
     end
+  end
+
+  defp process_result(result, %{errors: []}, _options), do: {:ok, result, []}
+
+  defp process_result(result, context, options) do
+    if strict_errors?(context.errors, options) do
+      {:error, Enum.reverse(context.errors), result}
+    else
+      {:ok, result, Enum.reverse(context.errors)}
+    end
+  end
+
+  defp strict_errors?(errors, options) do
+    variable_errors? =
+      Enum.any?(errors, fn
+        %Solid.UndefinedVariableError{} -> true
+        %Solid.MatcherNotImplementedError{} -> true
+        _ -> false
+      end)
+
+    filter_errors? = Enum.any?(errors, &match?(%Solid.UndefinedFilterError{}, &1))
+
+    (options[:strict_variables] == true && variable_errors?) ||
+      (options[:strict_filters] == true && filter_errors?)
   end
 end

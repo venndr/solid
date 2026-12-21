@@ -1,53 +1,91 @@
 defmodule Solid.Partial do
   @moduledoc false
 
-  alias Solid.{Caching.NoCache, Context, FileSystem.Prepared, Renderer, Template}
+  alias Solid.{Argument, Context, RenderPlan, Renderer}
+  alias Solid.FileSystem.Prepared
 
-  # Bound memory even for a dynamic file system returning unique sources.
-  @max_sources 32
+  @typep cache_state :: map() | {module(), {binary(), binary()} | nil}
+  @type state :: {module(), term(), cache_state()} | map() | nil
 
+  # Bound retained sources when a dynamic file system returns new content
+  # on each iteration. Nothing in this map outlives the render.
+  @max_partials 32
+
+  # Always ask the file system, including for repeated or dynamic names.
+  def load(name, loc, %{partials: {module, instance, memo}} = context, options) do
+    case Solid.FileSystem.read(module, name, instance) do
+      {:ok, file} when is_tuple(memo) ->
+        source = if is_struct(file, Prepared), do: file.source, else: file
+        cached(source, context, options)
+
+      {:ok, %Prepared{grammar: nil, result: result}} ->
+        loaded(result, context, options)
+
+      {:ok, file} ->
+        source = if is_struct(file, Prepared), do: file.source, else: file
+
+        case memo do
+          %{^source => template} ->
+            {:ok, template, context, options}
+
+          _ ->
+            result = compile_for_render(source)
+            context = remember(result, source, context)
+            loaded(result, context, options)
+        end
+
+      {:error, error} ->
+        missing(error, loc, context)
+    end
+  end
+
+  def load(name, loc, context, options) do
+    options = Keyword.put(options, :tags, context.tags)
+
+    case load(name, context, options) do
+      {{:error, %Solid.TemplateError{}} = error, context} -> loaded(error, context, options)
+      {{:error, error}, context} -> missing(error, loc, context)
+      {result, context} -> loaded(result, context, options)
+    end
+  end
+
+  # MG tag implementations can request a complete template rather than
+  # the optimized instructions used by the built-in renderer.
+  @doc false
   def init(opts) do
-    if opts[:file_system] do
-      case Keyword.fetch(opts, :cache_module) do
-        :error -> %{}
-        {:ok, NoCache} -> nil
-        {:ok, _cache} -> :external
-      end
+    if opts[:file_system] && !Keyword.has_key?(opts, :cache_module), do: %{}
+  end
+
+  @doc false
+  def load(name, context, options) do
+    {file_system, instance} = options[:file_system] || {Solid.BlankFileSystem, nil}
+
+    case Solid.FileSystem.read(file_system, name, instance) do
+      {:ok, file} ->
+        cache = Keyword.get(options, :cache_module, Solid.Caching.NoCache)
+
+        if is_binary(file) and is_map(context.partials) and
+             not Keyword.has_key?(options, :cache_module) and
+             is_nil(Solid.FileSystem.grammar(options)) do
+          fetch_legacy(file, context, options)
+        else
+          {fetch(file, cache, options), context}
+        end
+
+      {:error, _} = error ->
+        {error, context}
     end
   end
 
-  def load(name, context, opts) do
-    {fs, instance} = opts[:file_system] || {Solid.BlankFileSystem, nil}
-    parser = Keyword.get(opts, :parser, Solid.Parser)
-    cache = Keyword.get(opts, :cache_module, :default)
-
-    # Read on every invocation, even after a hit. Reusing the name alone
-    # would serve stale content from stateful or request-scoped file systems.
-    case fs.read_template_file(name, instance) do
-      %Prepared{parser: ^parser, result: result} when cache in [:default, NoCache] ->
-        {result, context}
-
-      %Prepared{source: source} ->
-        fetch(source, parser, cache, context, opts)
-
-      source ->
-        fetch(source, parser, cache, context, opts)
-    end
-  end
-
-  # User parsers may perform work of their own. They opt in to reuse with
-  # prepared files or a cache adapter, just as on the previous release.
-  defp fetch(source, Solid.Parser, :default, %{partials: memo} = context, opts)
-       when is_map(memo) do
+  defp fetch_legacy(source, %{partials: memo} = context, opts) do
     case memo do
       %{^source => template} ->
         {{:ok, template}, context}
 
       _ ->
-        case parse(source, opts) do
+        case Solid.parse(source, opts) do
           {:ok, template} = result ->
-            memo = if map_size(memo) < @max_sources, do: memo, else: %{}
-            {result, %{context | partials: Map.put(memo, source, template)}}
+            {result, %{context | partials: memoize(memo, source, template)}}
 
           error ->
             {error, context}
@@ -55,53 +93,174 @@ defmodule Solid.Partial do
     end
   end
 
-  defp fetch(source, _, cache, context, opts) when cache in [:default, NoCache],
-    do: {Solid.parse(source, opts), context}
+  # Cache adapters still see every request. Keep the last content key to
+  # avoid hashing identical sources on successive calls in a loop.
+  defp cached(source, %{partials: {fs, instance, {cache, last}}} = context, options) do
+    {key, context} =
+      case last do
+        {^source, key} ->
+          {key, context}
 
-  defp fetch(source, parser, cache, context, opts) do
-    {key, context} = cache_key(source, parser, context)
+        _ ->
+          key = cache_key(source)
+          {key, %{context | partials: {fs, instance, {cache, {source, key}}}}}
+      end
 
+    case for_render(fetch_key(source, key, cache, [])) do
+      {:ok, %Solid.Template{} = template} ->
+        {:ok, template, context, Keyword.put(options, :tags, context.tags)}
+
+      result ->
+        loaded(result, context, options)
+    end
+  end
+
+  # The outer render already checked scopes, filters and matcher. Reuse
+  # the selected plan after the adapter has done its lookup. A cache can
+  # return a custom template, which still needs full option selection.
+  defp for_render({:ok, %Solid.Template{parsed_template: [%Solid.Text{text: text}]}}),
+    do: {:ok, text}
+
+  defp for_render({:ok, %Solid.Template{plan: plan, tags: _} = template} = result)
+       when is_list(plan) do
+    if template.tags == Solid.Tag.default_tags(),
+      do: {:ok, RenderPlan.partial(template)},
+      else: result
+  end
+
+  defp for_render(result), do: result
+
+  defp remember({:ok, template}, source, %{partials: {module, instance, memo}} = context) do
+    %{context | partials: {module, instance, memoize(memo, source, template)}}
+  end
+
+  defp remember({:error, _}, _, context), do: context
+
+  defp memoize(memo, source, template) do
+    memo = if map_size(memo) < @max_partials, do: memo, else: %{}
+    Map.put(memo, source, template)
+  end
+
+  @compile {:inline, loaded: 3}
+  defp loaded({:ok, template}, context, options), do: {:ok, template, context, options}
+  defp loaded({:error, error}, context, _), do: {:error, [], Context.put_errors(context, error)}
+
+  defp missing(error, loc, context) do
+    error = if Map.has_key?(error, :loc), do: %{error | loc: loc}, else: error
+    {:error, "This liquid context does not allow includes.", Context.put_errors(context, error)}
+  end
+
+  defp compile_for_render(source) do
+    case Solid.Parser.parse_partial(source, &RenderPlan.output/1) do
+      {:ok, prefix, tree} -> {:ok, RenderPlan.partial(prefix, tree)}
+      {:error, errors} -> {:error, Solid.template_error(source, errors)}
+    end
+  end
+
+  # Strict mode and custom matchers can still use the original parse tree.
+  # A different grammar or a custom cache must receive the original source.
+  defp fetch(%Prepared{} = file, cache, options) do
+    if cache == Solid.Caching.NoCache and Map.has_key?(file, :parsed) and
+         file.grammar == Solid.FileSystem.grammar(options) do
+      file.parsed
+    else
+      fetch(file.source, cache, options)
+    end
+  end
+
+  defp fetch(source, Solid.Caching.NoCache, options), do: Solid.parse(source, options)
+
+  defp fetch(source, cache, options) do
+    # Keep the existing key for default parsing. A partial compiled with custom
+    # tags or conditional filters must not bypass a different caller's policy.
+    key_input =
+      case Solid.FileSystem.grammar(options) do
+        nil -> source
+        Solid.Parser.Legacy -> source
+        grammar -> :erlang.term_to_binary({grammar, source})
+      end
+
+    fetch_key(source, cache_key(key_input), cache, options)
+  end
+
+  defp cache_key(input), do: :crypto.hash(:md5, input) |> Base.encode16(case: :lower)
+
+  defp fetch_key(source, key, cache, options) do
     case cache.get(key) do
-      {:ok, _} = result ->
-        {result, context}
+      {:ok, template} ->
+        {:ok, template}
 
       {:error, :not_found} ->
-        result = Solid.parse(source, opts)
-        with {:ok, template} <- result, do: cache.put(key, template)
-        {result, context}
+        with {:ok, template} <- Solid.parse(source, options) do
+          cache.put(key, template)
+          {:ok, template}
+        end
     end
   end
 
-  defp parse(source, opts) do
-    case Solid.Parser.Output.parse(source) do
-      {:ok, tree} -> {:ok, Template.new(tree)}
-      :fallback -> Solid.parse(source, opts)
+  def bindings([], context, _options), do: {%{}, context}
+  def bindings(args, context, _options) when args == %{}, do: {%{}, context}
+
+  def bindings([{key, arg}], context, options) do
+    {:ok, value, context} = Argument.get(arg, context, [], options)
+    {%{key => value}, context}
+  end
+
+  def bindings(arguments, context, options) do
+    Enum.reduce(arguments, {%{}, context}, fn {key, arg}, {vars, context} ->
+      {:ok, value, context} = Argument.get(arg, context, [], options)
+      {Map.put(vars, key, value), context}
+    end)
+  end
+
+  def render("", _, context, _), do: {[], context}
+
+  def render(text, _, context, _) when is_binary(text),
+    do: {[Renderer.text(text, context.render_mode)], context}
+
+  def render({:inline, entries}, inner, context, options) do
+    {text, inner} =
+      Renderer.render(
+        entries,
+        %{inner | matcher_options: options, render_mode: context.render_mode},
+        options
+      )
+
+    {text, Context.put_errors(context, inner.errors)}
+  end
+
+  # In a prepared render, the parent already checked the matcher and filter
+  # options. Start an isolated scope and return only errors and parsed sources.
+  def render({:plan, entries}, inner, %{partials: partials} = context, options) do
+    inner = if is_struct(inner, Context), do: inner, else: %Context{counter_vars: inner}
+
+    {text, inner} =
+      Renderer.render(
+        entries,
+        %{
+          inner
+          | partials: partials,
+            matcher_options: options,
+            render_mode: context.render_mode
+        },
+        options
+      )
+
+    finish(text, inner, context)
+  catch
+    {exp, text, inner} when exp in [:break_exp, :continue_exp] ->
+      finish(text, inner, context)
+  end
+
+  def render(template, inner, context, options) do
+    case Solid.render_template(template, inner, options, context.render_mode) do
+      {:ok, text, []} -> {text, context}
+      {:ok, text, errors} -> {text, Context.put_errors(context, Enum.reverse(errors))}
+      {:error, errors, text} -> {text, Context.put_errors(context, Enum.reverse(errors))}
     end
   end
 
-  # Only the key can be reused. Cache adapters may return a different
-  # template for each lookup, even for consecutive identical sources.
-  defp cache_key(source, parser, %{partials: {source, parser, key}} = context), do: {key, context}
-
-  defp cache_key(source, parser, context) do
-    input = if parser == Solid.Parser, do: source, else: :erlang.term_to_binary({parser, source})
-    key = :crypto.hash(:md5, input) |> Base.encode16(case: :lower)
-
-    if context.partials == :external or is_tuple(context.partials),
-      do: {key, %{context | partials: {source, parser, key}}},
-      else: {key, context}
-  end
-
-  def render(%Template{parsed_template: [text: text]}, _, context, _), do: {[text], context}
-
-  def render(template, values, context, opts) do
-    inner = %Context{
-      counter_vars: values,
-      matcher_module: Keyword.get(opts, :matcher_module, Solid.Matcher),
-      partials: context.partials
-    }
-
-    {text, inner} = Renderer.template(template, inner, opts)
+  defp finish(text, inner, context) do
     {text, Context.put_errors(%{context | partials: inner.partials}, inner.errors)}
   end
 end

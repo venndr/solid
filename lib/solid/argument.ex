@@ -1,115 +1,364 @@
 defmodule Solid.Argument do
-  @moduledoc """
-  An Argument can be a field that will be inside the context or
-  a value (String, Integer, etc)
-  """
+  alias Solid.{
+    Context,
+    Filter,
+    Lexer,
+    Literal,
+    MatcherNotImplementedError,
+    StandardFilter,
+    UndefinedVariableError,
+    Variable
+  }
 
-  alias Solid.{Context, Filter, UndefinedVariableError}
+  alias Solid.Parser.Loc
+  import Solid.NumberHelper, only: [to_integer: 1]
 
-  @spec get([field: [String.t() | integer]] | [value: term], Context.t(), Keyword.t()) ::
-          {:ok, term, Context.t()}
-  def get(arg, context, opts \\ [])
+  @type t :: Variable.t() | Literal.t() | Solid.Range.t()
 
-  def get(arg, context, []) do
-    get(arg, context, [], [])
+  @spec parse(Lexer.tokens()) ::
+          {:ok, t, Lexer.tokens()} | {:error, binary, Lexer.loc()}
+  def parse(tokens) do
+    case Literal.parse(tokens) do
+      {:ok, literal, rest} -> {:ok, literal, rest}
+      {:error, _, _} -> parse_range(tokens)
+    end
   end
 
-  def get(arg, context, opts) do
-    {filters, opts} = Keyword.pop(opts, :filters, [])
-    get(arg, context, filters, opts)
+  defp parse_range(tokens) do
+    case Solid.Range.parse(tokens) do
+      {:ok, range, rest} -> {:ok, range, rest}
+      {:error, _, _} -> parse_variable(tokens)
+    end
+  end
+
+  defp parse_variable(tokens) do
+    case Variable.parse(tokens) do
+      {:ok, var, rest} ->
+        {:ok, var, rest}
+
+      {:error, "Variable expected", meta} ->
+        {:error, "Argument expected", meta}
+
+      {:error, reason, meta} ->
+        {:error, reason, meta}
+    end
+  end
+
+  @spec parse_with_filters(Lexer.tokens()) ::
+          {:ok, t, [Filter.t()], Lexer.tokens()} | {:error, binary, Lexer.loc()}
+  def parse_with_filters(tokens) do
+    with {:ok, argument, rest} <- parse(tokens),
+         {:ok, filters, rest} <- filters(rest) do
+      {:ok, argument, filters, rest}
+    end
+  end
+
+  defp filters(tokens, filters \\ []) do
+    case tokens do
+      [{:pipe, _}, {:identifier, meta, filter} | rest] ->
+        case rest do
+          [{:colon, colon_meta} | rest] ->
+            case arguments(rest) do
+              {:ok, [], positional_arguments, _} when map_size(positional_arguments) == 0 ->
+                {:error, "Arguments expected", colon_meta}
+
+              {:ok, positional_arguments, named_arguments, rest} ->
+                filter =
+                  %Filter{
+                    loc: Loc.new(meta),
+                    function: filter,
+                    positional_arguments: positional_arguments,
+                    named_arguments: named_arguments
+                  }
+
+                filters(rest, [filter | filters])
+
+              error ->
+                error
+            end
+
+          _ ->
+            filter =
+              %Filter{
+                loc: Loc.new(meta),
+                function: filter,
+                positional_arguments: [],
+                named_arguments: %{}
+              }
+
+            filters(rest, [filter | filters])
+        end
+
+      # MG permits repeated separators before a filter.
+      [{:pipe, _}, {:pipe, _} = pipe | rest] ->
+        filters([pipe | rest], filters)
+
+      [{:pipe, meta} | _rest] ->
+        {:error, "Filter expected", meta}
+
+      _ ->
+        {:ok, Enum.reverse(filters), tokens}
+    end
+  end
+
+  defp arguments(tokens, positional_arguments \\ [], named_arguments \\ %{})
+
+  defp arguments([{:end, _}] = tokens, positional_arguments, named_arguments),
+    do: {:ok, Enum.reverse(positional_arguments), named_arguments, tokens}
+
+  # Another filter coming up
+  defp arguments([{:pipe, _} | _rest] = tokens, positional_arguments, named_arguments) do
+    {:ok, Enum.reverse(positional_arguments), named_arguments, tokens}
+  end
+
+  defp arguments(tokens, positional_arguments, named_arguments) do
+    case tokens do
+      [{:identifier, _meta, variable_name}, {:colon, _} | rest] ->
+        case parse(rest) do
+          {:ok, argument, rest} ->
+            named_arguments = Map.put(named_arguments, variable_name, argument)
+
+            case rest do
+              [{:comma, _} | rest] ->
+                arguments(rest, positional_arguments, named_arguments)
+
+              _ ->
+                {:ok, Enum.reverse(positional_arguments), named_arguments, rest}
+            end
+
+          error ->
+            error
+        end
+
+      _rest ->
+        case parse(tokens) do
+          {:ok, argument, rest} ->
+            positional_arguments = [argument | positional_arguments]
+
+            case rest do
+              [{:comma, _} | rest] ->
+                arguments(rest, positional_arguments, named_arguments)
+
+              _ ->
+                {:ok, Enum.reverse(positional_arguments), named_arguments, rest}
+            end
+
+          error ->
+            error
+        end
+    end
+  end
+
+  @doc "Similar to get/4 but outputs a printable representation"
+  @spec render(t, Context.t(), [Filter.t()], Keyword.t()) :: {:ok, binary, Context.t()}
+  def render(arg, context, filters, opts \\ []) do
+    {:ok, value, context} = get(arg, context, filters, opts)
+
+    {:ok, stringify!(value), context}
   end
 
   @doc false
-  def get([value: value], context, filters, opts), do: result(value, filters, context, opts)
+  def stringify!(value) when is_binary(value), do: value
+  def stringify!(value) when is_integer(value), do: Integer.to_string(value)
 
-  def get([field: keys], context, filters, opts) do
-    scopes = Keyword.get(opts, :scopes, [:iteration_vars, :vars, :counter_vars])
+  def stringify!(value) when is_list(value) do
+    value
+    |> List.flatten()
+    |> Enum.map_join(&stringify!/1)
+  end
 
-    case Context.get_in(context, keys, scopes, opts) do
-      {:ok, value} ->
-        result(value, filters, context, opts)
+  def stringify!(value) when is_float(value), do: Solid.NumberHelper.float_to_string(value)
 
-      {:error, {:not_found, key}} ->
+  def stringify!(%Decimal{} = value), do: Solid.NumberHelper.decimal_to_string(value)
+
+  def stringify!(value) when is_map(value) and not is_struct(value) do
+    Solid.Inspect.inspect(value)
+  end
+
+  def stringify!(%Literal.Empty{}), do: ""
+  def stringify!(%Literal.Blank{}), do: ""
+
+  def stringify!(range) when is_struct(range, Range) do
+    "#{range.first}..#{range.last}"
+  end
+
+  def stringify!(two_tuple) when is_tuple(two_tuple) and tuple_size(two_tuple) == 2 do
+    "#{elem(two_tuple, 0)}#{elem(two_tuple, 1)}"
+  end
+
+  def stringify!(value), do: to_string(value)
+
+  @default_scopes [:iteration_vars, :vars, :counter_vars]
+  @blank_literals [Literal.Blank, Literal.Empty]
+
+  @doc """
+  Like `get/4`, for an operand of a comparison (`==`, `!=`, `contains`, ...)
+  or a `when` value. A bare `blank` or `empty` is kept as `%Literal.Blank{}` or
+  `%Literal.Empty{}`, so the comparison checks the other side's emptiness.
+  """
+  @spec get_operand(t, Context.t(), [Filter.t()], Keyword.t()) :: {:ok, term, Context.t()}
+  def get_operand(arg, context, filters, opts \\ [])
+
+  def get_operand(%Literal{value: %struct{} = literal}, context, [], _opts)
+      when struct in @blank_literals,
+      do: {:ok, literal, context}
+
+  def get_operand(arg, context, filters, opts), do: get(arg, context, filters, opts)
+
+  @doc "Resolve a legacy tag argument, including optional filters."
+  def get(arg, context), do: get(arg, context, [])
+  def get(arg, context, opts) when is_list(arg), do: Solid.LegacyArgument.get(arg, context, opts)
+  def get(arg, context, filters), do: get(arg, context, filters, [])
+
+  defdelegate bindings(ast, context, opts), to: Solid.LegacyArgument
+  defdelegate parse_named_arguments(ast, context, opts \\ []), to: Solid.LegacyArgument
+
+  @spec get(t, Context.t(), [Filter.t()], Keyword.t()) :: {:ok, term, Context.t()}
+  def get(arg, context, filters, opts) when is_list(arg),
+    do: Solid.LegacyArgument.get(arg, context, filters, opts)
+
+  def get(arg, context, filters, opts) do
+    case fetch(arg, context, filters, opts) do
+      {:ok, value, context} -> {:ok, value, context}
+      {:error, exception, context} -> {:ok, Exception.message(exception), context}
+    end
+  end
+
+  @doc """
+  Like `get/4`, but tells a filter that fails apart from a value.
+
+  When a filter fails, the error is put in the context and `{:error, exception, context}` is
+  returned. `get/4` uses the error message as the value instead, which is what an output
+  renders.
+  """
+  @spec fetch(t, Context.t(), [Filter.t()], Keyword.t()) ::
+          {:ok, term, Context.t()} | {:error, Exception.t(), Context.t()}
+  def fetch(arg, context, filters, opts \\ []) do
+    {value, context} = resolve(arg, context, opts)
+    apply_filters(value, filters, context, opts)
+  end
+
+  defp resolve(arg, context, opts) do
+    case do_get(arg, context, opts) do
+      {:ok, value, context} ->
+        {value, context}
+
+      {:error, {:not_found, key}, context} ->
         context =
           if Keyword.get(opts, :strict_variables, false) do
-            Context.put_errors(context, %UndefinedVariableError{variable: key})
+            Context.put_errors(context, %UndefinedVariableError{
+              variable: key,
+              original_name: arg.original_name,
+              loc: arg.loc
+            })
           else
             context
           end
 
-        result(nil, filters, context, opts)
+        {nil, context}
+
+      {:error, {{:protocol_not_implemented, mod}, key}, context} ->
+        context =
+          if Keyword.get(opts, :strict_variables, false) do
+            Context.put_errors(context, %MatcherNotImplementedError{
+              struct: mod,
+              variable: key,
+              original_name: arg.original_name,
+              loc: arg.loc
+            })
+          else
+            context
+          end
+
+        {nil, context}
     end
   end
 
-  defp result(input, filters, context, _) when filters in [[], nil], do: {:ok, input, context}
+  # `blank` and `empty` evaluate to `""`. Only a condition operand or a `when`
+  # value keeps them as emptiness checks: see `get_operand/4`.
+  defp do_get(%Literal{value: %struct{}}, context, _options) when struct in @blank_literals,
+    do: {:ok, "", context}
 
-  defp result(input, filters, context, opts) do
-    {value, context} = apply_filters(input, filters, context, opts)
-    {:ok, value, context}
+  defp do_get(%Literal{value: value}, context, _options), do: {:ok, value, context}
+
+  defp do_get(%Variable{} = variable, context, options) do
+    scopes = Keyword.get(options, :scopes, @default_scopes)
+    Context.get_in(context, variable, scopes, options)
   end
 
-  defp apply_filters(input, [], context, _opts), do: {input, context}
+  defp do_get(%Solid.Range{} = range, context, options) do
+    {:ok, start, context} = get(range.start, context, [], options)
+    {:ok, finish, context} = get(range.finish, context, [], options)
 
-  defp apply_filters(
-         input,
-         [{:filter, [filter, {:arguments, [{:named_arguments, args}]}]} | filters],
-         context,
-         opts
-       ) do
-    {:ok, values, context} = parse_named_arguments(args, context, opts)
-
-    {result, context} =
-      filter
-      |> Filter.apply([input | values], opts)
-      |> case do
-        {:error, exception, value} ->
-          {value, Context.put_errors(context, exception)}
-
-        {:ok, value} ->
-          {value, context}
+    start =
+      case to_integer(start) do
+        {:ok, integer} -> integer
+        _ -> 0
       end
 
-    apply_filters(result, filters, context, opts)
-  end
-
-  defp apply_filters(input, [{:filter, [filter, {:arguments, args}]} | filters], context, opts) do
-    {values, context} = positional(args, context, opts)
-
-    {result, context} =
-      filter
-      |> Filter.apply([input | values], opts)
-      |> case do
-        {:error, exception, value} ->
-          {value, Context.put_errors(context, exception)}
-
-        {:ok, value} ->
-          {value, context}
+    finish =
+      case to_integer(finish) do
+        {:ok, integer} -> integer
+        _ -> 0
       end
 
-    apply_filters(result, filters, context, opts)
+    {:ok, start..finish//1, context}
   end
 
-  defp positional([], context, _opts), do: {[], context}
+  defp apply_filters(input, nil, context, _opts), do: {:ok, input, context}
+  defp apply_filters(input, [], context, _opts), do: {:ok, input, context}
 
-  defp positional([arg | args], context, opts) do
-    {:ok, value, context} = get([arg], context, [], opts)
-    {tail, context} = positional(args, context, opts)
-    {[value | tail], context}
+  defp apply_filters(input, [filter | filters], context, opts) do
+    {args, context} = filter_args(input, filter, context, opts)
+
+    case StandardFilter.apply(filter.function, args, filter.loc, opts) do
+      {:ok, value} ->
+        apply_filters(value, filters, context, opts)
+
+      {:error, exception, value} ->
+        {:ok, value, Context.put_errors(context, exception)}
+
+      {:error, exception} ->
+        {:error, exception, Context.put_errors(context, exception)}
+    end
   end
 
-  @spec parse_named_arguments(list, Context.t(), Keyword.t()) :: {:ok, list, Context.t()}
-  def parse_named_arguments(ast, context, opts \\ []) do
-    {map, context} = bindings(ast, context, opts)
-    {:ok, [map], context}
+  defp filter_args(input, %{positional_arguments: args, named_arguments: named}, context, opts)
+       when map_size(named) == 0 do
+    case args do
+      [] ->
+        {[input], context}
+
+      [%Literal{value: value}] when not is_struct(value) ->
+        {[input, value], context}
+
+      [arg] ->
+        {:ok, value, context} = get(arg, context, [], opts)
+        {[input, value], context}
+
+      args ->
+        {values, context} = positional_args(args, context, opts)
+        {[input | values], context}
+    end
   end
 
-  @doc false
-  def bindings(ast, context, opts), do: bindings(ast, %{}, context, opts)
+  defp filter_args(input, filter, context, opts) do
+    {values, context} = positional_args(filter.positional_arguments, context, opts)
 
-  defp bindings([], map, context, _opts), do: {map, context}
+    {named, context} =
+      Enum.reduce(filter.named_arguments, {%{}, context}, fn {key, arg}, {named, context} ->
+        {:ok, value, context} = get(arg, context, [], opts)
+        {Map.put(named, key, value), context}
+      end)
 
-  defp bindings([name, arg | rest], map, context, opts) do
-    {:ok, value, context} = get([arg], context, opts)
-    bindings(rest, Map.put(map, name, value), context, opts)
+    args = if named == %{}, do: values, else: values ++ [named]
+    {[input | args], context}
+  end
+
+  defp positional_args(args, context, opts) do
+    Enum.map_reduce(args, context, fn arg, context ->
+      {:ok, value, context} = get(arg, context, [], opts)
+      {value, context}
+    end)
   end
 end

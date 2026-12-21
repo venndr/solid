@@ -1,4 +1,4 @@
-defmodule Solid.ArgumentTest do
+defmodule Solid.LegacyArgumentTest do
   use ExUnit.Case, async: true
   import Solid.Argument
   alias Solid.UndefinedVariableError
