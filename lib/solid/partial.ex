@@ -4,6 +4,9 @@ defmodule Solid.Partial do
   alias Solid.{Argument, Context, RenderPlan, Renderer}
   alias Solid.FileSystem.Prepared
 
+  @typep cache_state :: map() | {module(), {binary(), binary()} | nil}
+  @type state :: {module(), term(), cache_state()} | nil
+
   # Bound retained sources when a dynamic file system returns new content
   # on each iteration. Nothing in this map outlives the render.
   @max_partials 32
@@ -11,6 +14,10 @@ defmodule Solid.Partial do
   # Always ask the file system, including for repeated or dynamic names.
   def load(name, loc, %{partials: {module, instance, memo}} = context, options) do
     case module.read_template_file(name, instance) do
+      {:ok, file} when is_tuple(memo) ->
+        source = if is_struct(file, Prepared), do: file.source, else: file
+        cached(source, context, options)
+
       {:ok, %Prepared{result: result}} ->
         loaded(result, context, options)
 
@@ -40,6 +47,43 @@ defmodule Solid.Partial do
         missing(error, loc, context)
     end
   end
+
+  # Cache adapters still see every request. Keep the last content key to
+  # avoid hashing identical sources on successive calls in a loop.
+  defp cached(source, %{partials: {fs, instance, {cache, last}}} = context, options) do
+    {key, context} =
+      case last do
+        {^source, key} ->
+          {key, context}
+
+        _ ->
+          key = cache_key(source)
+          {key, %{context | partials: {fs, instance, {cache, {source, key}}}}}
+      end
+
+    case for_render(fetch_key(source, key, cache, [])) do
+      {:ok, %Solid.Template{} = template} ->
+        {:ok, template, context, Keyword.put(options, :tags, context.tags)}
+
+      result ->
+        loaded(result, context, options)
+    end
+  end
+
+  # The outer render already checked scopes, filters and matcher. Reuse
+  # the selected plan after the adapter has done its lookup. A cache can
+  # return a custom template, which still needs full option selection.
+  defp for_render({:ok, %Solid.Template{parsed_template: [%Solid.Text{text: text}]}}),
+    do: {:ok, text}
+
+  defp for_render({:ok, %Solid.Template{plan: plan} = template} = result)
+       when is_list(plan) do
+    if template.tags == Solid.Tag.default_tags(),
+      do: {:ok, RenderPlan.partial(template)},
+      else: result
+  end
+
+  defp for_render(result), do: result
 
   defp remember({:ok, template}, source, %{partials: {module, instance, memo}} = context) do
     memo = if map_size(memo) < @max_partials, do: memo, else: %{}
@@ -86,8 +130,12 @@ defmodule Solid.Partial do
         :erlang.term_to_binary({source, options[:tags], options[:filters_in_conditional_tags]})
       end
 
-    key = :crypto.hash(:md5, key_input) |> Base.encode16(case: :lower)
+    fetch_key(source, cache_key(key_input), cache, options)
+  end
 
+  defp cache_key(input), do: :crypto.hash(:md5, input) |> Base.encode16(case: :lower)
+
+  defp fetch_key(source, key, cache, options) do
     case cache.get(key) do
       {:ok, template} ->
         {:ok, template}

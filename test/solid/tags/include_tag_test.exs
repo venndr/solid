@@ -34,6 +34,20 @@ defmodule Solid.Tags.IncludeTagTest do
     end
   end
 
+  defmodule ChangingCache do
+    @behaviour Solid.Caching
+
+    @impl true
+    def get(key) do
+      send(self(), {:get, key})
+      source = if Process.put(__MODULE__, true), do: "B{{ x }}", else: "A{{ x }}"
+      Solid.parse(source)
+    end
+
+    @impl true
+    def put(_, _), do: raise("unexpected cache miss")
+  end
+
   defp render(source, data, files, options \\ []) do
     template = Solid.parse!(source, options)
     opts = Keyword.put(options, :file_system, {Files, files})
@@ -299,6 +313,24 @@ defmodule Solid.Tags.IncludeTagTest do
     assert render(source, %{"name" => "two"}, prepared, cache_module: Cache) == "two"
     assert_received {:get, ^key}
     refute_received {:put, _}
+  end
+
+  test "a repeated source reuses the key but respects every cache response" do
+    template = Solid.parse!("{% include 'item', x: 1 %}{% render 'item', x: 2 %}")
+    files = %{"item" => "{{ x }}"}
+    expected = :crypto.hash(:md5, files["item"]) |> Base.encode16(case: :lower)
+
+    for opts <- [
+          [cache_module: ChangingCache, file_system: {Files, files}],
+          [file_system: {Files, Solid.FileSystem.prepare(files)}, cache_module: ChangingCache]
+        ] do
+      Process.delete(ChangingCache)
+      assert {:ok, output, []} = Solid.render(template, %{}, opts)
+      assert IO.iodata_to_binary(output) == "A1B2"
+      assert_received {:get, ^expected}
+      assert_received {:get, ^expected}
+      refute_received {:get, _}
+    end
   end
 
   test "cached partials respect the conditional filter setting" do

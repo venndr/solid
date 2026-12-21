@@ -17,7 +17,7 @@ defmodule Solid.Context do
           iteration_vars: %{optional(String.t()) => term},
           cycle_state: map,
           registers: map,
-          partials: {module(), term(), map()} | nil,
+          partials: Solid.Partial.state(),
           errors: Solid.errors(),
           matcher_module: module,
           tags: %{String.t() => module}

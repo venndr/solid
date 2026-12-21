@@ -55,8 +55,9 @@ defmodule Solid.RenderPlan do
 
   def select(template, context, _), do: {template.parsed_template, context}
 
-  # Resolve the file system and check the options once per render. Custom
-  # caches and non-default parser settings use the regular partial loader.
+  # Resolve the file system and cache once per render. Explicit NoCache
+  # and non-default parser settings use the regular partial loader.
+  defp options([], {:cache, _}), do: nil
   defp options([], :external), do: nil
   defp options([], partials), do: partials
   defp options([{:scopes, _} | _], _), do: :fallback
@@ -71,6 +72,16 @@ defmodule Solid.RenderPlan do
 
   defp options([{:filters_in_conditional_tags, flag} | rest], partials) when flag in [false, nil],
     do: options(rest, partials)
+
+  defp options([{:cache_module, cache} | rest], nil) when cache != Solid.Caching.NoCache,
+    do: options(rest, {:cache, cache})
+
+  defp options([{:cache_module, cache} | rest], {fs, instance, memo})
+       when is_map(memo) and cache != Solid.Caching.NoCache,
+       do: options(rest, {fs, instance, {cache, nil}})
+
+  defp options([{:file_system, {fs, instance}} | rest], {:cache, cache}),
+    do: options(rest, {fs, instance, {cache, nil}})
 
   defp options([{:file_system, {module, instance}} | rest], nil),
     do: options(rest, {module, instance, %{}})
