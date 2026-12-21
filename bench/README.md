@@ -19,24 +19,49 @@ always parsed before timing renders.
 
 | Mode | Source lookup during rendering | Partial parsing |
 | --- | --- | --- |
-| `disk` (default) | Read the file on every call | Every call |
-| `memory` | Look up the source in a map | Every call |
+| `disk` (default) | Read the file on every call | On first use per render |
+| `memory` | Look up the source in a map | On first use per render |
+| `prepared` | Look up a prepared value in a map | Once when building the map |
 | `cached` | Look up the source in the same kind of map | Reuse parsed partials through `Solid.Caching` |
 
 The memory modes load each fixture's `.liquid` files into a separate map
 before timing. The map accepts names with or without the extension and
-never falls back to disk. The cache is local to the benchmark VM and is
-warmed before timing. Each render still evaluates the current data.
+never falls back to disk. The `cached` adapter is local to the benchmark VM
+and is warmed before timing. In `prepared` mode Benchee reports the cost of
+`Solid.FileSystem.prepare/1` for each selected folder as a separate job.
+All modes call the file system and evaluate the current data on every use.
 
 Run Benchee without file reads during rendering with
 `ONLY=001,006 PARTIALS=memory mix run bench/run.exs`.
 
-To isolate the cost of file access, compare two modes on the **same build**.
-The second command measures the additional effect of caching parsed partials.
+To isolate the cost of file access or preparation, compare two modes on
+the **same build**.
 
 ```sh
 ONLY=001,006 BASELINE_PARTIALS=disk PARTIALS=memory mix run bench/run.exs
+ONLY=001,006 BASELINE_PARTIALS=memory PARTIALS=prepared mix run bench/run.exs
 ONLY=001,006 BASELINE_PARTIALS=memory PARTIALS=cached mix run bench/run.exs
+```
+
+### Timing just the includes
+
+`ONLY=include` selects six small entry templates using the original fixture
+partials and data. `header`, `footer`, `snippet` and `post` each include one
+partial. `loop_include` calls `include` inside a 50-row loop. `include_for`
+passes the same 50 posts to one `include … for` tag. The posts cycle through
+the fixture's original list. Individual job names also work with `ONLY`.
+
+To compare with the last revision before the partial optimizations, keep
+both builds on in-memory file systems. The first run uses raw source maps
+on both sides. The second prepares the current build's map before rendering.
+
+```sh
+baseline=$(mktemp -d)
+git archive 9632fb5 | tar -xf - -C "$baseline"
+(cd "$baseline" && mix deps.get && mix compile)
+ONLY=include,001,006 BASELINE="$baseline/_build/dev" PARTIALS=memory mix run bench/run.exs
+ONLY=include,001,006 BASELINE="$baseline/_build/dev" BASELINE_PARTIALS=memory PARTIALS=prepared mix run bench/run.exs
+ONLY=include PARTIALS=prepared mix run bench/run.exs
 ```
 
 ## Comparing render speed across revisions
@@ -74,12 +99,12 @@ that predate `include`.
 To compare the renderer on those two pages as well, the following commands
 add just the new tag, its registration and the shared partial helper to
 the original `62cc1cf` source. Report these results separately as a modified
-baseline. Run from the revision that introduced `include`.
+baseline. The three files come from the version before the partial optimizations.
 
 ```sh
 baseline=$(mktemp -d)
 git archive 62cc1cf | tar -xf - -C "$baseline"
-git archive HEAD lib/solid/tag.ex lib/solid/partial.ex lib/solid/tags/include_tag.ex | tar -xf - -C "$baseline"
+git archive 9632fb5 lib/solid/tag.ex lib/solid/partial.ex lib/solid/tags/include_tag.ex | tar -xf - -C "$baseline"
 (cd "$baseline" && mix deps.get && mix compile)
 ONLY=001,006 PARTIALS=memory BASELINE="$baseline/_build/dev" mix run bench/run.exs
 ```

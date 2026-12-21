@@ -20,22 +20,36 @@ defmodule Bench.FileSystem do
   because of the dot in the name.
   """
   @behaviour Solid.FileSystem
+  # The worker running an older baseline loads this module for its read callback.
+  @compile {:no_warn_undefined, {Solid.FileSystem, :prepare, 1}}
 
   def options(root, "disk"), do: [file_system: {__MODULE__, root}]
 
-  def options(root, mode) when mode in ["memory", "cached"] do
-    files =
-      root
-      |> Path.join("**/*.liquid")
-      |> Path.wildcard()
-      |> Map.new(fn path -> {Path.relative_to(path, root), File.read!(path)} end)
+  def options(root, "memory"), do: [file_system: {__MODULE__, sources(root)}]
 
-    opts = [file_system: {__MODULE__, files}]
-    if mode == "cached", do: [{:cache_module, Bench.PartialCache} | opts], else: opts
+  def options(root, "cached"),
+    do: [cache_module: Bench.PartialCache, file_system: {__MODULE__, sources(root)}]
+
+  def options(root, "prepared") do
+    unless Code.ensure_loaded?(Solid.FileSystem) and
+             function_exported?(Solid.FileSystem, :prepare, 1) do
+      raise "this build cannot prepare partials, use BASELINE_PARTIALS=memory"
+    end
+
+    [file_system: {__MODULE__, Solid.FileSystem.prepare(sources(root))}]
   end
 
   def options(_, mode) do
-    raise ArgumentError, "expected disk, memory or cached for partials, got #{inspect(mode)}"
+    raise ArgumentError,
+          "expected disk, memory, prepared or cached for partials, got #{inspect(mode)}"
+  end
+
+  def sources(root) do
+    root
+    |> Path.join("**/*.liquid")
+    |> Path.wildcard()
+    |> List.delete(Path.join(root, "index.liquid"))
+    |> Map.new(fn path -> {Path.relative_to(path, root), File.read!(path)} end)
   end
 
   @impl true
@@ -64,15 +78,20 @@ defmodule Bench.Compare do
 
   # Isolate each build (including consolidated protocols) in its own local
   # BEAM. Alternate the order so changes in host load affect both builds.
-  def run(fixtures, baseline, candidate) do
+  def run(fixtures, {baseline, before_mode}, {candidate, current_mode}) do
     before = start(baseline)
     current = start(candidate)
 
     try do
-      for {name, old_fixture, new_fixture} <- fixtures do
-        {:ok, new_output, sample_current} = warmup(current, new_fixture)
+      for {name, source, data, root} <- fixtures do
+        {new_output, sample_current} =
+          case warmup(current, source, data, root, current_mode) do
+            {:ok, {:ok, _, []} = output, sample} -> {output, sample}
+            {:ok, result, _} -> raise "failed to render #{name}: #{inspect(result)}"
+            {:error, error} -> raise "failed to parse #{name}: #{Exception.message(error)}"
+          end
 
-        case warmup(before, old_fixture) do
+        case warmup(before, source, data, root, before_mode) do
           {:ok, ^new_output, sample_before} ->
             compare(name, sample_before, sample_current)
 
@@ -129,7 +148,11 @@ defmodule Bench.Compare do
     peer
   end
 
-  defp warmup(peer, fixture) do
+  defp warmup(peer, source, data, root, mode) do
+    # Prepare each map with that worker's version of Solid before timing.
+    opts = :peer.call(peer, Bench.FileSystem, :options, [root, mode], :infinity)
+    fixture = {source, data, opts}
+
     with {:ok, output, _} <- :peer.call(peer, __MODULE__, :batch, [fixture, 100], :infinity) do
       time = sample(peer, fixture, 200)
       n = max(1, round(20_000 / time))

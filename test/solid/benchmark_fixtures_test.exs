@@ -15,7 +15,7 @@ defmodule Solid.BenchmarkFixturesTest do
       assert {:ok, output, []} =
                Solid.render(page, data, Bench.FileSystem.options(templates, "disk"))
 
-      for mode <- ["memory", "cached"] do
+      for mode <- ["memory", "cached", "prepared"] do
         opts = Bench.FileSystem.options(templates, mode)
         assert {:ok, ^output, []} = Solid.render(page, data, opts)
       end

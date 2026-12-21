@@ -11,7 +11,8 @@
 #   WARMUP=1        warmup seconds per job (default: 1)
 #   TIME=3          measurement seconds per job (default: 3)
 #   MEMORY=1        memory measurement seconds per job, 0 to skip (default: 1)
-#   PARTIALS=memory  load sources from disk (default), memory, or cached (parsed)
+#   ONLY=include    isolate single and repeated includes using the fixture partials
+#   PARTIALS=memory  use disk (default), memory, prepared, or cached partials
 #   BASELINE=path   compare renders against a second dev build (see README)
 #   BASELINE_PARTIALS=disk   compare partial modes, using this build unless BASELINE is set
 
@@ -32,54 +33,58 @@ only =
     csv -> String.split(csv, ",", trim: true)
   end
 
-fixtures =
+pages =
   root
   |> File.ls!()
   |> Enum.sort()
   |> Enum.filter(&File.dir?(Path.join(root, &1)))
-  |> Enum.filter(fn name -> is_nil(only) or name in only end)
-  |> Enum.map(fn name ->
-    dir = Path.join(root, name)
+  |> Enum.map(&{&1, &1, nil})
+
+# Use the same partials as the full pages. Exercise a list passed to a single
+# include separately from an include invoked on each iteration of a loop.
+includes = [
+  {"header", "001", "{% include 'header.liquid' %}"},
+  {"footer", "001", "{% include 'footer.liquid' %}"},
+  {"snippet", "006", "{% include 'snippet.liquid' %}"},
+  {"post", "001", "{% include 'featured_content.liquid', featured_post: posts[0] %}"},
+  {"loop_include", "001",
+   "{% for post in posts %}{% include 'featured_content.liquid', featured_post: post %}{% endfor %}"},
+  {"include_for", "001", "{% include 'featured_content.liquid' for posts as featured_post %}"}
+]
+
+selected =
+  if only do
+    Enum.filter(pages ++ includes, fn {name, _, source} ->
+      name in only or ("include" in only and not is_nil(source))
+    end)
+  else
+    pages
+  end
+
+fixtures =
+  for {name, id, source} <- selected do
+    dir = Path.join(root, id)
     template_dir = Path.join(dir, "templates")
-    opts = Bench.FileSystem.options(template_dir, mode)
-    {file_system, instance} = opts[:file_system]
-    {:ok, source} = file_system.read_template_file("index.liquid", instance)
+    source = source || File.read!(Path.join(template_dir, "index.liquid"))
     data = dir |> Path.join("data.json") |> File.read!() |> Jason.decode!()
 
-    {name, source, data, opts}
-  end)
+    data =
+      if name in ["loop_include", "include_for"] do
+        Map.update!(data, "posts", &Enum.take(Stream.cycle(&1), 50))
+      else
+        data
+      end
+
+    {name, source, data, template_dir}
+  end
 
 if fixtures == [], do: Mix.raise("no matching fixtures in #{root}")
-
-# Fail before timing if the current build has lost support for a fixture or
-# one of its partials. Solid.render!/3 can otherwise hide non-strict errors.
-Enum.each(fixtures, fn {name, source, data, opts} ->
-  template = Solid.parse!(source, opts)
-
-  case Solid.render(template, data, opts) do
-    {:ok, _, []} -> :ok
-    result -> Mix.raise("failed to render #{name}: #{inspect(result)}")
-  end
-end)
 
 if baseline || baseline_mode do
   before = baseline_mode || mode
   current = Mix.Project.build_path()
   IO.puts("Partials: #{before} → #{mode}")
-
-  pairs =
-    for {name, source, data, opts} <- fixtures do
-      old_opts =
-        if before == mode do
-          opts
-        else
-          Bench.FileSystem.options(Path.join([root, name, "templates"]), before)
-        end
-
-      {name, {source, data, old_opts}, {source, data, opts}}
-    end
-
-  Bench.Compare.run(pairs, baseline || current, current)
+  Bench.Compare.run(fixtures, {baseline || current, before}, {current, mode})
 else
   IO.puts("Partials: #{mode}")
 
@@ -91,6 +96,33 @@ else
       memory_time: seconds.("MEMORY", "1"),
       print: [fast_warning: false]
     ]
+  end
+
+  directories = fixtures |> Enum.map(&elem(&1, 3)) |> Enum.uniq()
+  options = Map.new(directories, &{&1, Bench.FileSystem.options(&1, mode)})
+
+  fixtures =
+    for {name, source, data, dir} <- fixtures do
+      opts = Map.fetch!(options, dir)
+      template = Solid.parse!(source, opts)
+      # Solid.render!/3 can hide non-strict errors. Check the full result first.
+      case Solid.render(template, data, opts) do
+        {:ok, _, []} -> :ok
+        result -> Mix.raise("failed to render #{name}: #{inspect(result)}")
+      end
+
+      {name, source, data, opts}
+    end
+
+  if mode == "prepared" do
+    setup_jobs =
+      directories
+      |> Map.new(fn dir ->
+        sources = Bench.FileSystem.sources(dir)
+        {Path.basename(Path.dirname(dir)), fn -> Solid.FileSystem.prepare(sources) end}
+      end)
+
+    Benchee.run(setup_jobs, opts_for.("prepare partials"))
   end
 
   parse_jobs =
