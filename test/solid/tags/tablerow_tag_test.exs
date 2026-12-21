@@ -190,5 +190,125 @@ defmodule Solid.Tags.TablerowTagTest do
                ~s(<tr class="row1">\n<td class="col1">1</td><td class="col2">2</td></tr>\n) <>
                  ~s(<tr class="row2"><td class="col1">3</td></tr>\n)
     end
+
+    test "huge range without cols is walked without building a list" do
+      template =
+        "{% tablerow i in (1..1000000000000) %}{{ i }}-{{ tablerowloop.length }}{% break %}{% endtablerow %}"
+
+      assert Solid.Helpers.render(template) ==
+               ~s(<tr class="row1">\n<td class="col1">1-1000000000000</td></tr>\n)
+    end
+
+    test "huge range with cols breaks in a later row" do
+      template =
+        "{% tablerow i in (1..1000000000000) cols: 2 %}{{ i }}{% if i == 3 %}{% break %}{% endif %}{% endtablerow %}"
+
+      assert Solid.Helpers.render(template) ==
+               ~s(<tr class="row1">\n<td class="col1">1</td><td class="col2">2</td></tr>\n) <>
+                 ~s(<tr class="row2"><td class="col1">3</td></tr>\n)
+    end
+
+    test "break on the last cell of a row closes the row once" do
+      template =
+        "{% tablerow i in (1..4) cols: 2 %}{{ i }}{% if i == 2 %}{% break %}{% endif %}{% endtablerow %}"
+
+      assert Solid.Helpers.render(template) ==
+               ~s(<tr class="row1">\n<td class="col1">1</td><td class="col2">2</td></tr>\n)
+    end
+
+    test "a cell keeps bytes that are not valid UTF-8" do
+      template = "{% tablerow i in list %}{{ i }}{% endtablerow %}"
+
+      assert Solid.Helpers.render(template, %{"list" => [<<0xFF>>]}) ==
+               ~s(<tr class="row1">\n<td class="col1">) <> <<0xFF>> <> "</td></tr>\n"
+    end
+
+    test "cols of 0 or less puts every cell in one row" do
+      template =
+        "{% tablerow i in (1..3) cols: c %}{{ i }}-{{ tablerowloop.index }}-{{ tablerowloop.col_last }}{% endtablerow %}"
+
+      expected =
+        ~s(<tr class="row1">\n<td class="col1">1-1-false</td><td class="col2">2-2-false</td>) <>
+          ~s(<td class="col3">3-3-false</td></tr>\n)
+
+      for c <- [0, -1, -5] do
+        assert Solid.Helpers.render(template, %{"c" => c}) == expected
+      end
+    end
+
+    test "cols of 0 with an empty collection" do
+      template = "{% tablerow i in items cols: 0 %}{{ i }}{% endtablerow %}"
+
+      assert Solid.Helpers.render(template, %{"items" => []}) == ~s(<tr class="row1">\n</tr>\n)
+    end
+
+    test "limit counts from the offset" do
+      template =
+        "{% tablerow i in (1..5) offset: 2 limit: 2 %}{{ i }}-{{ tablerowloop.length }}{% endtablerow %}"
+
+      assert Solid.Helpers.render(template) ==
+               ~s(<tr class="row1">\n<td class="col1">3-2</td><td class="col2">4-2</td></tr>\n)
+    end
+
+    test "negative offset starts at the first item" do
+      template = "{% tablerow i in (1..3) offset: -2 %}{{ i }}{% endtablerow %}"
+
+      assert Solid.Helpers.render(template) ==
+               ~s(<tr class="row1">\n<td class="col1">1</td><td class="col2">2</td><td class="col3">3</td></tr>\n)
+    end
+
+    test "negative offset with limit ends at offset + limit" do
+      template = "{% tablerow i in (1..5) offset: -2 limit: 3 %}{{ i }}{% endtablerow %}"
+
+      assert Solid.Helpers.render(template) ==
+               ~s(<tr class="row1">\n<td class="col1">1</td></tr>\n)
+    end
+
+    test "a literal is a valid loop variable name" do
+      template = "{% tablerow true in s %}{{ true }}{% endtablerow %}"
+
+      assert Solid.Helpers.render(template, %{"s" => [1, 2]}) ==
+               ~s(<tr class="row1">\n<td class="col1">true</td><td class="col2">true</td></tr>\n)
+    end
+
+    test "loop variable must be a name" do
+      assert parse("{% tablerow a.b in s %}{% endtablerow %}") ==
+               {:error, "Expected 'in'", %{line: 1, column: 14}}
+
+      assert parse("{% tablerow [a] in s %}{% endtablerow %}") ==
+               {:error, "Variable name expected", %{line: 1, column: 13}}
+    end
+
+    test "negative limit renders an empty row" do
+      template = "{% tablerow i in (1..5) offset: 1 limit: -1 %}{{ i }}{% endtablerow %}"
+
+      assert Solid.Helpers.render(template) == ~s(<tr class="row1">\n</tr>\n)
+    end
+  end
+
+  describe "blank bodies" do
+    test "a blank body keeps its whitespace" do
+      template = ~s<{% tablerow i in xs %} {% assign a = 1 %} {% endtablerow %}>
+
+      assert {:ok,
+              %TablerowTag{
+                body: [%Solid.Text{text: " "}, %Solid.Tags.AssignTag{}, %Solid.Text{text: " "}],
+                blank: true
+              }, _} = parse(template)
+    end
+
+    test "is not blank when the body has output" do
+      assert {:ok, %TablerowTag{blank: false} = tag, _} =
+               parse(~s<{% tablerow i in xs %}{{ i }}{% endtablerow %}>)
+
+      refute Solid.Block.blank?(tag)
+    end
+
+    test "an enclosing if treats a tablerow with a blank body as blank" do
+      template = "[{% if true %} {% tablerow i in (1..2) %} {% endtablerow %} {% endif %}]"
+
+      assert template |> Solid.parse!() |> Solid.render!(%{}) |> to_string() ==
+               ~s([<tr class="row1">\n<td class="col1"> </td><td class="col2"> </td></tr>\n])
+    end
   end
 end

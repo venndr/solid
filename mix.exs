@@ -2,7 +2,7 @@ defmodule Solid.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/edgurgel/solid"
-  @version "1.3.4"
+  @version "1.5.3"
 
   def project do
     [
@@ -15,8 +15,14 @@ defmodule Solid.MixProject do
       name: "solid",
       package: package(),
       docs: docs(),
-      deps: deps()
+      deps: deps(),
+      aliases: aliases()
     ]
+  end
+
+  # Aliases only apply in this project, so they are not shipped to users
+  defp aliases do
+    ["golden.update": ["run --no-start test/golden_liquid/update.exs"]]
   end
 
   def application do
@@ -28,11 +34,12 @@ defmodule Solid.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:decimal, "~> 3.0"},
+      {:decimal, "~> 3.0 and >= 3.2.1"},
       {:date_time_parser, "~> 1.2"},
       {:benchee, "~> 1.3", only: :dev},
       {:dialyxir, "~> 1.0", only: :dev, runtime: false},
       {:ex_doc, "~> 0.40.3", only: :dev, runtime: false},
+      {:ex_fuzz, "~> 0.2.1", only: [:dev, :test]},
       {:jason, "~> 1.0", only: [:dev, :test]},
       {:mix_test_watch, "~> 1.3", only: [:dev, :test], runtime: false}
     ]

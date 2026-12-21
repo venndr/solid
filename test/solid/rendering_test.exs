@@ -140,12 +140,23 @@ defmodule Solid.RenderingTest do
              Solid.render!(template, data, scopes: [:counter_vars, :iteration_vars])
   end
 
-  test "iteration scope includes loop metadata for virtual and indirect accesses" do
+  test "a missing struct matcher does not leak a lower scope's value" do
+    data = %{"i" => %{"x" => "outer"}, "list" => [~D[2026-01-02]]}
+
+    for expr <- ["{{ i.x }}", "{{ forloop.index }}{{ i.x }}"] do
+      template = Solid.parse!("{% for i in list %}#{expr}{% endfor %}")
+      result = Solid.render!(template, data)
+      assert result == Solid.render!(%{template | plan: nil}, data)
+      refute IO.iodata_to_binary(result) =~ "outer"
+    end
+  end
+
+  test "iteration scope exposes loop metadata through indirect access, not virtual root keys" do
     template =
       Solid.parse!("{% for i in items %}{{ size }}:{{ [key].index }}:{{ i }};{% endfor %}")
 
     assert IO.iodata_to_binary(Solid.render!(template, %{"items" => ~w(a b), "key" => "forloop"})) ==
-             "2:1:a;2:2:b;"
+             ":1:a;:2:b;"
   end
 
   test "duplicate when matches render each body in order" do
@@ -162,15 +173,15 @@ defmodule Solid.RenderingTest do
     assert [["else"]] = Solid.render!(template, %{"x" => "b"})
   end
 
-  test "logical operators evaluate the right-hand side even if the left decides the result" do
+  test "logical operators skip errors on the right when the left decides the result" do
     template = Solid.parse!("{% if true or missing %}yes{% endif %}")
 
-    assert {:error, [%Solid.UndefinedVariableError{original_name: "missing"}], [["yes"]]} =
+    assert {:ok, [["yes"]], []} =
              Solid.render(template, %{}, strict_variables: true)
 
     template = Solid.parse!("{% if false and 'a' < 1 %}yes{% else %}no{% endif %}")
 
-    assert {:ok, _, [%Solid.ArgumentError{message: "comparison of String with 1 failed"}]} =
+    assert {:ok, [["no"]], []} =
              Solid.render(template, %{})
   end
 
@@ -192,17 +203,15 @@ defmodule Solid.RenderingTest do
 
   test "filter errors stop the pipeline and preserve positions, output shape and order" do
     template = Solid.parse!("a{% assign n = 1 | modulo: 0 | plus: 3 %}{{n}}{% echo n %}b")
-    message = "Liquid error (line 1): divided by 0"
 
-    assert {:ok, ["a", [], ^message, [^message], "b"],
+    assert {:ok, ["a", [], "", [""], "b"],
             [%Solid.ArgumentError{message: "divided by 0", loc: %Loc{line: 1, column: 20}}]} =
              Solid.render(template, %{})
 
     template = Solid.parse!("A {{ x | url_encode | append: '!' }} B")
     assert ["A ", "!", " B"] = Solid.render!(template, %{})
 
-    assert {:error, [%Solid.UndefinedFilterError{filter: "url_encode", loc: %Loc{column: 10}}],
-            ["A ", "", " B"]} = Solid.render(template, %{}, strict_filters: true)
+    assert {:ok, ["A ", "!", " B"], []} = Solid.render(template, %{}, strict_filters: true)
 
     assert {:ok, _, [%Solid.WrongFilterArityError{filter: :apply, arity: 1, expected_arity: 4}]} =
              Solid.render(Solid.parse!("{{ name | apply }}"), %{"name" => "abc"})

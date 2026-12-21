@@ -8,6 +8,8 @@ defmodule Solid.StandardFilter do
 
   import Kernel, except: [abs: 1, ceil: 1, round: 1, floor: 1, apply: 2]
 
+  @ascii_whitespace [" ", "\t", "\n", "\v", "\f", "\r"]
+
   @spec apply(String.t(), list(), Solid.Parser.Loc.t(), keyword()) ::
           {:ok, any()} | {:error, Exception.t(), any()} | {:error, Exception.t()}
   def apply(filter, args, loc, opts) do
@@ -56,22 +58,24 @@ defmodule Solid.StandardFilter do
 
   defp find_correct_function(_callback, _fn_name, _arity, _loc), do: :error
 
+  defp apply_filter(__MODULE__, "undefined_call_error", _, _), do: :error
+
   defp apply_filter(mod_or_callback, func, args, loc) do
     if is_function(mod_or_callback, 2) do
       mod_or_callback.(func, args)
     else
-      name = existing_function!(mod_or_callback, func)
-
-      if function_exported?(mod_or_callback, name, length(args)) do
-        {:ok, Kernel.apply(mod_or_callback, name, args)}
-      else
-        find_correct_function(mod_or_callback, name, length(args), loc)
+      with {:ok, name} <- existing_function(mod_or_callback, func) do
+        if function_exported?(mod_or_callback, name, length(args)) do
+          {:ok, Kernel.apply(mod_or_callback, name, args)}
+        else
+          find_correct_function(mod_or_callback, name, length(args), loc)
+        end
       end
     end
   rescue
-    # Unknown function name atom or unknown function -> fallback
-    ArgumentError ->
-      :error
+    # Raised by the filter itself.
+    e in ArgumentError ->
+      {:error, %Solid.ArgumentError{message: Exception.message(e), loc: loc}}
 
     e in Solid.ArgumentError ->
       # augment error with loc
@@ -87,9 +91,11 @@ defmodule Solid.StandardFilter do
   # could otherwise raise a flaky ArgumentError for a perfectly valid filter.
   # Loading first keeps this an O(1) atom-table lookup and still never interns
   # arbitrary atoms from untrusted template input.
-  defp existing_function!(module, func) do
+  defp existing_function(module, func) do
     Code.ensure_loaded(module)
-    String.to_existing_atom(func)
+    {:ok, String.to_existing_atom(func)}
+  rescue
+    ArgumentError -> :error
   end
 
   @doc """
@@ -139,7 +145,7 @@ defmodule Solid.StandardFilter do
     decimal_input = to_decimal(input)
     decimal_minimum = to_decimal(minimum)
 
-    if Decimal.compare(decimal_input, decimal_minimum) == :lt do
+    if compare_decimals(decimal_input, decimal_minimum) == :lt do
       if original_float?(minimum) do
         decimal_to_float(decimal_minimum)
       else
@@ -169,7 +175,7 @@ defmodule Solid.StandardFilter do
     decimal_input = to_decimal(input)
     decimal_maximum = to_decimal(maximum)
 
-    if Decimal.compare(decimal_input, decimal_maximum) == :gt do
+    if compare_decimals(decimal_input, decimal_maximum) == :gt do
       if original_float?(maximum) do
         decimal_to_float(decimal_maximum)
       else
@@ -212,7 +218,13 @@ defmodule Solid.StandardFilter do
   Converts a `DateTime`/`NaiveDateTime` struct into another date format.
   The input may also be a Unix timestamp or an ISO 8601 date string.
 
-  The format for this syntax is the same as `Calendar.strftime/2`.
+  The format for this syntax is the same as `Calendar.strftime/2`, plus:
+
+    * `%k` and `%l` - the hour from 0 to 23 and from 1 to 12, padded with a space
+    * `%L` and `%N` - the fraction of the second, in 3 and 9 digits. A width is the number of
+      digits, as in `%6N`
+    * `%V` - the ISO 8601 week number
+    * `%G` and `%g` - the year the ISO 8601 week belongs to, in 4 and 2 digits
 
   To get the current time, pass the special word `"now"` (or `"today"`) to `date`.
 
@@ -220,13 +232,19 @@ defmodule Solid.StandardFilter do
   "0"
   iex> Solid.StandardFilter.date("1970-01-01 00:00:01Z", "%s")
   "1"
+  iex> Solid.StandardFilter.date("2024-01-01 09:00:00Z", "%k|%l")
+  " 9| 9"
+  iex> Solid.StandardFilter.date("2024-12-30 09:00:00.005Z", "%L|%6N|%G-W%V")
+  "005|005000|2025-W01"
   """
   @spec date(term, term) :: String.t()
   def date(date, format) when format in [nil, ""] or is_struct(format, Empty), do: date
 
   def date(date, format) when is_map(date) and is_binary(format) do
+    if date_width_too_large?(format), do: raise(%Solid.ArgumentError{message: "internal"})
+
     try do
-      Calendar.strftime(date, format)
+      Calendar.strftime(date, expand_directives(format, date))
     rescue
       _ -> ""
     end
@@ -264,6 +282,75 @@ defmodule Solid.StandardFilter do
 
   def date(date, _), do: date
 
+  # `Calendar.strftime/2` pads a directive such as `%10d` to whatever width it is given, one
+  # character at a time, so a huge width takes seconds and gigabytes. A width has no leading
+  # zero (`0` is a flag), so more than 4 digits is always too large. `%%` is a literal `%`, so
+  # digits after it are text.
+  @date_max_width 1000
+
+  defp date_width_too_large?(format) do
+    ~r/%%|%[-_0^#]*(\d+)/
+    |> Regex.scan(format, capture: :all_but_first)
+    |> Enum.any?(fn
+      [width] -> byte_size(width) > 4 or String.to_integer(width) > @date_max_width
+      [] -> false
+    end)
+  end
+
+  # Replaces the directives that `Calendar.strftime/2` does not have. `%%` is matched so that the
+  # `k` in `%%k` stays text.
+  defp expand_directives(format, date) do
+    Regex.replace(~r/%%|%([-_0]?)(\d*)([klNLVGg])/, format, fn
+      "%%", _, _, _ -> "%%"
+      _, flag, width, directive -> expand_directive(directive, flag, width, date)
+    end)
+  end
+
+  # The hour is padded with a space, unless the directive has its own padding flag
+  defp expand_directive("k", "", width, _date), do: "%_#{width}H"
+  defp expand_directive("k", flag, width, _date), do: "%#{flag}#{width}H"
+  defp expand_directive("l", "", width, _date), do: "%_#{width}I"
+  defp expand_directive("l", flag, width, _date), do: "%#{flag}#{width}I"
+
+  # The width is the number of digits after the decimal point, and a padding flag has no effect
+  defp expand_directive("N", _flag, width, date), do: fraction(date, width_or(width, 9))
+  defp expand_directive("L", _flag, width, date), do: fraction(date, width_or(width, 3))
+
+  defp expand_directive("V", flag, width, date) do
+    {_year, week} = iso_week(date)
+    pad_number(week, flag, width_or(width, 2))
+  end
+
+  defp expand_directive("G", flag, width, date) do
+    {year, _week} = iso_week(date)
+    pad_number(year, flag, width_or(width, 4))
+  end
+
+  defp expand_directive("g", flag, width, date) do
+    {year, _week} = iso_week(date)
+    pad_number(rem(year, 100), flag, width_or(width, 2))
+  end
+
+  defp fraction(%{microsecond: {microsecond, _precision}}, digits) do
+    microsecond
+    |> pad_number("0", 6)
+    |> String.pad_trailing(digits, "0")
+    |> binary_part(0, digits)
+  end
+
+  defp iso_week(%{year: year, month: month, day: day}),
+    do: :calendar.iso_week_number({year, month, day})
+
+  defp pad_number(number, "-", _width), do: Integer.to_string(number)
+
+  defp pad_number(number, flag, width) do
+    padding = if flag == "_", do: " ", else: "0"
+    number |> Integer.to_string() |> String.pad_leading(width, padding)
+  end
+
+  defp width_or("", default), do: default
+  defp width_or(width, _default), do: String.to_integer(width)
+
   @doc """
   Allows you to specify a fallback in case a value doesn’t exist.
   `default` will show its value if the left side is nil, false, or empty
@@ -295,7 +382,7 @@ defmodule Solid.StandardFilter do
 
   @spec default(any, any, map) :: any
   def default(input, value, opts) do
-    if opts["allow_false"] === true and input === false do
+    if is_map(opts) and opts["allow_false"] === true and input === false do
       false
     else
       default(input, value)
@@ -319,12 +406,7 @@ defmodule Solid.StandardFilter do
   """
   @spec divided_by(term, term) :: number
   def divided_by(input, operand) do
-    apply_operation(input, operand, &Integer.floor_div/2, fn input, operand ->
-      # Float division by zero results in Infinity, -Infinity or NaN
-      Decimal.Context.with(%{Decimal.Context.get() | traps: []}, fn ->
-        Decimal.div(input, operand)
-      end)
-    end)
+    apply_operation(input, operand, &Integer.floor_div/2, untrapped(&Decimal.div/2))
   rescue
     ArithmeticError ->
       raise %Solid.ArgumentError{message: "divided by 0"}
@@ -371,17 +453,19 @@ defmodule Solid.StandardFilter do
   nil
   iex> Solid.StandardFilter.first(%{"a" => "b"})
   ["a", "b"]
+  iex> Solid.StandardFilter.first(%{})
+  nil
   """
   @spec first(term) :: any
   def first(input) when is_list(input), do: List.first(input)
   def first(input) when is_binary(input), do: String.first(input)
   def first(start.._//_), do: start
-  # Maps are not ordered making this result not consistent with Ruby's liquid ordered hash
-  def first(input) when is_map(input) do
-    input
-    |> Enum.take(1)
-    |> hd()
-    |> Tuple.to_list()
+  # Maps are not ordered, so the "first" pair is whichever one the map yields first
+  def first(input) when is_map(input) and not is_struct(input) do
+    case Enum.take(input, 1) do
+      [{key, value}] -> [key, value]
+      [] -> nil
+    end
   end
 
   def first(_), do: nil
@@ -400,28 +484,50 @@ defmodule Solid.StandardFilter do
   @spec floor(term) :: integer
   def floor(input), do: round_to_integer(input, :floor)
 
-  # Decimal.round/3 can also round an integer if it exceeds the active precision.
-  @integer_limit Integer.pow(10, %Decimal.Context{}.precision)
+  defp round_to_integer(input, _mode) when is_integer(input), do: input
 
   defp round_to_integer(input, mode) do
-    if is_integer(input) and Kernel.abs(input) < @integer_limit and
-         Decimal.Context.get() == %Decimal.Context{} do
-      input
-    else
-      input |> to_decimal() |> Decimal.round(0, mode) |> Decimal.to_integer()
-    end
+    input |> to_decimal() |> round_decimal(0, mode) |> Decimal.to_integer()
   end
 
   @doc """
-  Removes all occurrences of nil from a list
+  Removes all occurrences of nil from an array.
+
+  With a `property`, removes instead the items whose `property` is `nil`. Items are read like
+  `where` reads them. If any item has no properties at all (`nil`, a boolean, a float), the
+  whole result is `nil`.
+
+  A value that is not an array counts as an array with only that value, and `nil` as an empty
+  array.
 
   iex> Solid.StandardFilter.compact([1, nil, 2, nil, 3])
   [1, 2, 3]
+  iex> Solid.StandardFilter.compact([%{"a" => 1}, %{"a" => nil}, %{"b" => 2}], "a")
+  [%{"a" => 1}]
+  iex> Solid.StandardFilter.compact(["abc", "xyz"], "b")
+  ["abc"]
   """
-  @spec compact(term) :: list
-  def compact(input) when is_list(input), do: Enum.reject(input, &(&1 == nil))
-  def compact(input), do: compact([input])
-  def compact(input, property) when is_list(input), do: Enum.reject(input, &(&1[property] == nil))
+  @spec compact(term, term) :: list | nil
+  def compact(input, property \\ nil)
+
+  def compact(input, nil) do
+    input
+    |> to_array()
+    |> Enum.reject(&is_nil/1)
+  end
+
+  def compact(input, property) do
+    input
+    |> to_array()
+    |> Enum.reject(fn item ->
+      case fetch_property(item, property) do
+        {:ok, value} -> value == nil
+        :error -> throw({__MODULE__, :no_properties})
+      end
+    end)
+  catch
+    :throw, {__MODULE__, :no_properties} -> nil
+  end
 
   @doc """
   Concatenates (joins together) multiple arrays.
@@ -510,38 +616,55 @@ defmodule Solid.StandardFilter do
   ~w(a b c)
   iex> Solid.StandardFilter.split("", " ")
   []
+  iex> Solid.StandardFilter.split(" a  b\\tc\\nd ", " ")
+  ~w(a b c d)
+  iex> Solid.StandardFilter.split(",a,,b,,", ",")
+  ["", "a", "", "b"]
+  iex> Solid.StandardFilter.split("abc", "")
+  ~w(a b c)
   """
   @spec split(term, term) :: list(String.t())
-  def split(input, pattern), do: to_str(input) |> String.split(to_str(pattern), trim: true)
+  def split(input, pattern) do
+    input = to_str(input)
+
+    case to_str(pattern) do
+      " " ->
+        String.split(input, @ascii_whitespace, trim: true)
+
+      "" ->
+        String.codepoints(input)
+
+      pattern ->
+        input
+        |> String.split(pattern)
+        |> Enum.reverse()
+        |> Enum.drop_while(&(&1 == ""))
+        |> Enum.reverse()
+    end
+  end
 
   @doc """
-  Map through a list of hashes accessing `property`
+  Creates an array with the value of `property` of each item in an array.
+
+  A value that is not an array counts as an array with only that value, and `nil` as an empty
+  array. Items without properties, such as `nil`, booleans and floats, map to `nil`.
 
   iex> Solid.StandardFilter.map([%{"a" => "A"}, %{"a" => 1}], "a")
   ["A", 1]
+  iex> Solid.StandardFilter.map(%{"a" => "A"}, "a")
+  ["A"]
+  iex> Solid.StandardFilter.map([%{"a" => "A"}, nil, 1.5], "a")
+  ["A", nil, nil]
   """
-  def map(input, property) when is_list(input) do
+  def map(input, property) do
     input
-    |> List.flatten()
+    |> to_array()
     |> Enum.map(fn item ->
-      cond do
-        is_map(item) and not is_struct(item) ->
-          item[property]
-
-        is_integer(item) ->
-          raise %Solid.ArgumentError{message: "cannot select the property '#{property}'"}
-
-        true ->
-          nil
+      case fetch_property(item, property) do
+        {:ok, value} -> value
+        :error -> nil
       end
     end)
-  end
-
-  def map(input, property) when is_map(input) and not is_struct(input), do: input[property]
-  def map(input, _property) when is_binary(input), do: ""
-
-  def map(_input, property) do
-    raise %Solid.ArgumentError{message: "cannot select the property '#{property}'"}
   end
 
   @doc """
@@ -556,7 +679,7 @@ defmodule Solid.StandardFilter do
   """
   @spec minus(term, term) :: number
   def minus(input, number) do
-    apply_operation(input, number, &Kernel.-/2, &Decimal.sub/2)
+    apply_operation(input, number, &Kernel.-/2, untrapped(&Decimal.sub/2))
   end
 
   @doc """
@@ -581,16 +704,23 @@ defmodule Solid.StandardFilter do
       raise %Solid.ArgumentError{message: "divided by 0"}
     end
 
-    # The result takes the sign of the divisor
-    apply_operation(dividend, divisor, &Integer.mod/2, fn dividend, divisor ->
-      result = Decimal.rem(dividend, divisor)
+    apply_operation(dividend, divisor, &Integer.mod/2, &decimal_mod/2)
+  end
 
-      if Decimal.equal?(result, 0) or result.sign == divisor.sign do
-        result
-      else
-        Decimal.add(result, divisor)
-      end
-    end)
+  # Infinity has no remainder, so it gives NaN instead of raising. A number
+  # over ±Infinity is returned unchanged, without taking the divisor's sign
+  defp decimal_mod(%Decimal{coef: :inf}, _divisor), do: %Decimal{coef: :NaN}
+  defp decimal_mod(dividend, %Decimal{coef: :inf}), do: dividend
+
+  # The result takes the sign of the divisor, and a zero result is never -0.0
+  defp decimal_mod(dividend, divisor) do
+    result = Decimal.rem(dividend, divisor)
+
+    cond do
+      Decimal.equal?(result, 0) -> %{result | sign: 1}
+      result.sign == divisor.sign -> result
+      true -> Decimal.add(result, divisor)
+    end
   end
 
   @doc """
@@ -611,7 +741,7 @@ defmodule Solid.StandardFilter do
   """
   @spec plus(term, term) :: number
   def plus(input, number) do
-    apply_operation(input, number, &Kernel.+/2, &Decimal.add/2)
+    apply_operation(input, number, &Kernel.+/2, untrapped(&Decimal.add/2))
   end
 
   @doc """
@@ -747,16 +877,15 @@ defmodule Solid.StandardFilter do
   #   to_string(datetime)
   # end
 
-  defp to_str(input) when is_map(input), do: inspect(input)
-  defp to_str(input) when is_list(input), do: inspect(input, charlists: :as_lists)
+  defp to_str(%Decimal{} = input), do: Solid.NumberHelper.decimal_to_string(input)
+  defp to_str(input) when is_map(input) or is_list(input), do: Solid.Inspect.inspect(input)
 
-  defp to_str(input) when is_float(input) do
-    input
-    |> Decimal.from_float()
-    |> Decimal.to_string(:xsd)
+  defp to_str(input) when is_float(input), do: Solid.NumberHelper.float_to_string(input)
+
+  # Tuples, pids, references and functions have no String.Chars implementation
+  defp to_str(input) do
+    if String.Chars.impl_for(input), do: to_string(input), else: Kernel.inspect(input)
   end
-
-  defp to_str(input), do: to_string(input)
 
   @doc """
   Replaces only the first occurrence of the first argument in a string with the second argument.
@@ -825,7 +954,7 @@ defmodule Solid.StandardFilter do
     input_len = byte_size(input)
     string_len = byte_size(string)
 
-    if string_len == 0 do
+    if string_len == 0 or string_len > input_len do
       nil
     else
       0..(input_len - string_len)
@@ -872,7 +1001,7 @@ defmodule Solid.StandardFilter do
 
     input
     |> to_decimal()
-    |> Decimal.round(precision)
+    |> round_decimal(precision)
     |> then(fn result ->
       if original_float?(input) and precision > 0 do
         decimal_to_float(result)
@@ -888,7 +1017,7 @@ defmodule Solid.StandardFilter do
     if precision < 0 do
       input
       |> Decimal.new()
-      |> Decimal.round(precision)
+      |> round_decimal(precision)
       |> Decimal.to_integer()
     else
       input
@@ -900,15 +1029,21 @@ defmodule Solid.StandardFilter do
 
     if precision <= 0 do
       Decimal.from_float(input)
-      |> Decimal.round(precision)
+      |> round_decimal(precision)
       |> Decimal.to_integer()
     else
       Decimal.from_float(input)
-      |> Decimal.round(precision)
-      |> Decimal.normalize()
-      |> Decimal.to_float()
+      |> round_decimal(precision)
+      |> decimal_to_float()
       |> Kernel.+(0.0)
     end
+  end
+
+  def round(%Decimal{} = input, precision) do
+    precision = to_integer(precision)
+    result = round_decimal(input, precision)
+
+    if precision <= 0, do: Decimal.to_integer(result), else: decimal_to_float(result)
   end
 
   def round(_, _), do: 0
@@ -954,6 +1089,11 @@ defmodule Solid.StandardFilter do
   iex> Solid.StandardFilter.slice("Liquid", -3, 2)
   "ui"
 
+  A negative index counts from the end. Nothing is returned when it is before the beginning.
+
+  iex> Solid.StandardFilter.slice("Liquid", -7, 2)
+  ""
+
   iex> Solid.StandardFilter.slice([1, 2, 3], 1, 2)
   [2, 3]
   """
@@ -970,40 +1110,124 @@ defmodule Solid.StandardFilter do
         1
       end
 
+    input = if is_list(input), do: input, else: to_str(input)
+
+    # Elixir clamps a start before the beginning to 0, Liquid returns nothing
+    length = if offset < 0 and -offset > size(input), do: 0, else: length
+
     if is_list(input) do
       Enum.slice(input, offset, length)
     else
-      StringHelper.slice(to_str(input), offset, length)
+      StringHelper.slice(input, offset, length)
     end
   end
 
   @doc """
-  Sorts items in an array by a property of an item in the array. The order of the sorted array is case-sensitive.
+  Sorts items in an array, or by a property of each item when `property` is given.
+  The order is case-sensitive. `nil` values, and items without the property, are placed last.
+
+  Numbers are compared with numbers and strings with strings. Comparing values of other
+  combinations of types is an error.
 
   iex> Solid.StandardFilter.sort(~w(zebra octopus giraffe SallySnake))
   ~w(SallySnake giraffe octopus zebra)
+
+  iex> Solid.StandardFilter.sort([%{"n" => 10}, %{"m" => 1}, %{"n" => 9}], "n")
+  [%{"n" => 9}, %{"n" => 10}, %{"m" => 1}]
   """
-  @spec sort(list) :: list
-  def sort(input), do: Enum.sort(to_enum(input))
+  @spec sort(any, any) :: list | nil
+  def sort(input, property \\ nil) do
+    sort_by_property(input, property, &compare_values/2)
+  end
 
   @doc """
-  Sorts items in an array by a property of an item in the array. The order of the sorted array is case-sensitive.
+  Sorts items in an array in case-insensitive order, or by a property of each item when
+  `property` is given. `nil` values, and items without the property, are placed last.
 
   iex> Solid.StandardFilter.sort_natural(~w(zebra octopus giraffe SallySnake))
   ~w(giraffe octopus SallySnake zebra)
 
+  iex> Solid.StandardFilter.sort_natural(["b", "a", nil, "C", "B", "A"])
+  ["a", "A", "b", "B", "C", nil]
+
+  iex> Solid.StandardFilter.sort_natural([%{"t" => "b"}, %{"t" => "C"}, %{"t" => "a"}], "t")
+  [%{"t" => "a"}, %{"t" => "b"}, %{"t" => "C"}]
+
   iex> Solid.StandardFilter.sort_natural(123)
-  "123"
+  [123]
   """
-  @spec sort_natural(any) :: any
-  def sort_natural(input) when is_list(input) or is_struct(input, Range) do
-    input
-    |> to_enum()
-    |> Enum.sort(&(String.downcase(to_string(&1)) <= String.downcase(to_string(&2))))
+  @spec sort_natural(any, any) :: list | nil
+  def sort_natural(input, property \\ nil) do
+    sort_by_property(input, property, &compare_natural/2)
   end
 
-  def sort_natural(input) do
-    to_string(input)
+  # Without a property, items are compared directly. With one, each item is compared by
+  # the value of that property, and the result is nil if any item doesn't have properties.
+  defp sort_by_property(input, property, compare) do
+    items = to_array(input)
+
+    cond do
+      items == [] ->
+        []
+
+      property == nil ->
+        Enum.sort(items, &(compare.(&1, &2) != :gt))
+
+      Enum.all?(items, &has_properties?/1) ->
+        items
+        |> Enum.map(&{elem(fetch_property(&1, property), 1), &1})
+        |> Enum.sort(fn {a, _}, {b, _} -> compare.(a, b) != :gt end)
+        |> Enum.map(&elem(&1, 1))
+
+      true ->
+        nil
+    end
+  end
+
+  # `nil` sorts after everything else
+  defp compare_values(a, b) do
+    case compare_same_type(a, b) do
+      nil when a == nil -> :gt
+      nil when b == nil -> :lt
+      nil -> raise %Solid.ArgumentError{message: "cannot sort values of incompatible types"}
+      result -> result
+    end
+  end
+
+  defp compare_same_type(a, b) when is_number(a) and is_number(b), do: compare_ordered(a, b)
+  defp compare_same_type(a, b) when is_binary(a) and is_binary(b), do: compare_ordered(a, b)
+  defp compare_same_type(a, b) when is_list(a) and is_list(b), do: compare_lists(a, b)
+  defp compare_same_type(a, b) when a == b, do: :eq
+  defp compare_same_type(_a, _b), do: nil
+
+  defp compare_ordered(a, b) do
+    cond do
+      a < b -> :lt
+      a > b -> :gt
+      true -> :eq
+    end
+  end
+
+  # Element by element, then the shorter list first. nil if any pair can't be compared.
+  defp compare_lists([], []), do: :eq
+  defp compare_lists([], _), do: :lt
+  defp compare_lists(_, []), do: :gt
+
+  defp compare_lists([a | rest_a], [b | rest_b]) do
+    case compare_same_type(a, b) do
+      :eq -> compare_lists(rest_a, rest_b)
+      result -> result
+    end
+  end
+
+  # `nil` sorts after everything else, other values are compared
+  # case-insensitively as strings
+  defp compare_natural(nil, nil), do: :eq
+  defp compare_natural(nil, _), do: :gt
+  defp compare_natural(_, nil), do: :lt
+
+  defp compare_natural(a, b) do
+    compare_ordered(String.downcase(to_str(a)), String.downcase(to_str(b)))
   end
 
   @doc """
@@ -1051,7 +1275,17 @@ defmodule Solid.StandardFilter do
   """
   @spec times(term, term) :: number
   def times(input, operand) do
-    apply_operation(input, operand, &Kernel.*/2, &Decimal.mult/2)
+    apply_operation(input, operand, &Kernel.*/2, untrapped(&Decimal.mult/2))
+  end
+
+  # As with floats, an invalid operation such as Infinity - Infinity or
+  # 0 * Infinity gives NaN, and a division by zero gives ±Infinity or NaN
+  defp untrapped(decimal_fun) do
+    fn input, operand ->
+      Decimal.Context.with(%{Decimal.Context.get() | traps: []}, fn ->
+        decimal_fun.(input, operand)
+      end)
+    end
   end
 
   # Integers are operated on directly so big integers keep their precision
@@ -1099,8 +1333,11 @@ defmodule Solid.StandardFilter do
   iex> Solid.StandardFilter.truncate("Ground control to Major Tom.", 20, "")
   "Ground control to Ma"
   """
-  @spec truncate(String.t(), non_neg_integer, String.t()) :: String.t()
-  def truncate(input, length \\ 50, ellipsis \\ "...") do
+  @spec truncate(term, term, term) :: String.t() | nil
+  def truncate(input, length \\ 50, ellipsis \\ "...")
+  def truncate(nil, _length, _ellipsis), do: nil
+
+  def truncate(input, length, ellipsis) do
     length = to_integer!(length)
     input = to_str(input)
     ellipsis = to_str(ellipsis)
@@ -1160,17 +1397,36 @@ defmodule Solid.StandardFilter do
   end
 
   @doc """
-  Removes any duplicate elements in an array.
+  Removes any duplicate elements in an array. When `property` is given, items are duplicates
+  when they have the same value for that property, and the first one is kept.
 
   Output
   iex> Solid.StandardFilter.uniq(~w(ants bugs bees bugs ants))
   ~w(ants bugs bees)
+
+  iex> Solid.StandardFilter.uniq([%{"t" => "a", "i" => 1}, %{"t" => "a", "i" => 2}], "t")
+  [%{"t" => "a", "i" => 1}]
   """
-  @spec uniq(list) :: list
-  def uniq(input) do
+  @spec uniq(any, any) :: list | nil
+  def uniq(input, property \\ nil)
+
+  def uniq(input, nil) do
     input
     |> to_enum()
     |> Enum.uniq()
+  end
+
+  def uniq(input, property) do
+    input
+    |> to_array()
+    |> Enum.uniq_by(fn item ->
+      case fetch_property(item, property) do
+        {:ok, value} -> value
+        :error -> throw({__MODULE__, :no_properties})
+      end
+    end)
+  catch
+    :throw, {__MODULE__, :no_properties} -> nil
   end
 
   @doc """
@@ -1179,13 +1435,10 @@ defmodule Solid.StandardFilter do
   Output
   iex> Solid.StandardFilter.strip_newlines("Test \\ntext\\r\\n with line breaks.")
   "Test text with line breaks."
-
-  iex> Solid.StandardFilter.strip_newlines([[["Test \\ntext\\r\\n with "] | "line breaks."]])
-  "Test text with line breaks."
   """
-  @spec strip_newlines(iodata()) :: String.t()
-  def strip_newlines(iodata) do
-    replace_newlines(IO.iodata_to_binary(iodata), "")
+  @spec strip_newlines(term) :: String.t()
+  def strip_newlines(input) do
+    replace_newlines(to_str(input), "")
   end
 
   @doc """
@@ -1194,13 +1447,10 @@ defmodule Solid.StandardFilter do
   Output
   iex> Solid.StandardFilter.newline_to_br("Test \\ntext\\r\\n with line breaks.")
   "Test <br />\\ntext<br />\\n with line breaks."
-
-  iex> Solid.StandardFilter.newline_to_br([[["Test \\ntext\\r\\n with "] | "line breaks."]])
-  "Test <br />\\ntext<br />\\n with line breaks."
   """
-  @spec newline_to_br(iodata()) :: String.t()
-  def newline_to_br(iodata) do
-    replace_newlines(IO.iodata_to_binary(iodata), "<br />\n")
+  @spec newline_to_br(term) :: String.t()
+  def newline_to_br(input) do
+    replace_newlines(to_str(input), "<br />\n")
   end
 
   defp replace_newlines(input, replacement) do
@@ -1231,43 +1481,160 @@ defmodule Solid.StandardFilter do
 
   iex> input = [
   ...>   %{"id" => 1, "available" => true},
-  ...>   %{"id" => 2, "type" => false},
-  ...>   %{"id" => 3, "available" => true}
+  ...>   %{"id" => 2, "available" => false},
+  ...>   %{"id" => 3, "available" => true},
+  ...>   %{"id" => 4, "available" => nil},
+  ...>   %{"id" => 5}
   ...> ]
   iex> Solid.StandardFilter.where(input, "available")
   [%{"id" => 1, "available" => true}, %{"id" => 3, "available" => true}]
   """
-  @spec where(term, term, term) :: list
-  def where(input, key, value) do
-    if value == nil do
-      where(input, key)
-    else
-      input = to_enum(input)
-      for map <- input, Map.has_key?(map, key), map[key] == value, do: map
+  @spec where(term, term, term) :: list | nil
+  def where(input, property, value \\ nil) do
+    filter_array(input, property, value, [], &Enum.filter/2)
+  end
+
+  @doc """
+  Creates an array excluding the objects with a given property value,
+  or any truthy value by default.
+
+  iex> input = [
+  ...>   %{"id" => 1, "type" => "kitchen"},
+  ...>   %{"id" => 2, "type" => "bath"},
+  ...>   %{"id" => 3}
+  ...> ]
+  iex> Solid.StandardFilter.reject(input, "type", "kitchen")
+  [%{"id" => 2, "type" => "bath"}, %{"id" => 3}]
+  iex> Solid.StandardFilter.reject(input, "type")
+  [%{"id" => 3}]
+  """
+  @spec reject(term, term, term) :: list | nil
+  def reject(input, property, value \\ nil) do
+    filter_array(input, property, value, [], &Enum.reject/2)
+  end
+
+  @doc """
+  Tests whether any object in an array has a given property value,
+  or any truthy value by default.
+
+  iex> input = [%{"id" => 1, "type" => "kitchen"}, %{"id" => 2}]
+  iex> Solid.StandardFilter.has(input, "type", "kitchen")
+  true
+  iex> Solid.StandardFilter.has(input, "type", "bath")
+  false
+  iex> Solid.StandardFilter.has(input, "id")
+  true
+  """
+  @spec has(term, term, term) :: boolean | nil
+  def has(input, property, value \\ nil) do
+    filter_array(input, property, value, false, &Enum.any?/2)
+  end
+
+  @doc """
+  Returns the first object in an array with a given property value,
+  or any truthy value by default. Returns `nil` when nothing matches.
+
+  iex> input = [%{"id" => 1, "type" => "kitchen"}, %{"id" => 2, "type" => "bath"}]
+  iex> Solid.StandardFilter.find(input, "type", "bath")
+  %{"id" => 2, "type" => "bath"}
+  iex> Solid.StandardFilter.find(input, "type", "garage")
+  nil
+  """
+  @spec find(term, term, term) :: term
+  def find(input, property, value \\ nil) do
+    filter_array(input, property, value, nil, &Enum.find/2)
+  end
+
+  @doc """
+  Returns the index of the first object in an array with a given property value,
+  or any truthy value by default. Returns `nil` when nothing matches.
+
+  iex> input = [%{"id" => 1, "type" => "kitchen"}, %{"id" => 2, "type" => "bath"}]
+  iex> Solid.StandardFilter.find_index(input, "type", "bath")
+  1
+  iex> Solid.StandardFilter.find_index(input, "type", "garage")
+  nil
+  """
+  @spec find_index(term, term, term) :: non_neg_integer | nil
+  def find_index(input, property, value \\ nil) do
+    filter_array(input, property, value, nil, &Enum.find_index/2)
+  end
+
+  # Shared by `where`, `reject`, `has`, `find` and `find_index`.
+  #
+  # An item matches when its `property` equals `value`, or, without a value, when the
+  # property is truthy (anything except `nil` and `false`). An empty input returns
+  # `default`. If the items are checked up to one that doesn't have properties at all
+  # (`nil`, a boolean, a float), the whole result is `nil`.
+  defp filter_array(input, property, value, default, enum_fun) do
+    case to_array(input) do
+      [] ->
+        default
+
+      items ->
+        enum_fun.(items, fn item ->
+          case fetch_property(item, property) do
+            {:ok, found} when value == nil -> found not in [nil, false]
+            {:ok, found} -> found == value
+            :error -> throw({__MODULE__, :no_properties})
+          end
+        end)
+    end
+  catch
+    :throw, {__MODULE__, :no_properties} -> nil
+  end
+
+  # Like `to_enum/1`, but `nil` is an empty array
+  defp to_array(nil), do: []
+  defp to_array(input), do: to_enum(input)
+
+  defp has_properties?(item) do
+    is_map(item) or is_binary(item) or is_integer(item)
+  end
+
+  # Reads `property` from an array item:
+  #
+  #   * maps return the value under that key
+  #   * strings return `property` itself when they contain it, or the character at an
+  #     integer position
+  #   * integers return the bit at an integer position
+  #
+  # Returns `:error` for items that don't have properties, and raises when the item has
+  # properties but `property` has the wrong type for it.
+  defp fetch_property(item, property) when is_struct(item) do
+    case Solid.Matcher.match(item, [property]) do
+      {:ok, value} -> {:ok, value}
+      {:error, _} -> {:ok, nil}
     end
   end
 
-  @spec where(term, term) :: list
-  def where(input, key) do
-    input
-    |> to_enum
-    |> Enum.flat_map(fn item ->
-      if is_integer(item) do
-        raise %Solid.ArgumentError{message: "cannot select the property '#{key}'"}
-      end
+  defp fetch_property(item, property) when is_map(item), do: {:ok, Map.get(item, property)}
 
-      if is_map(item) && Map.has_key?(item, key) do
-        [item]
-      else
-        []
-      end
-    end)
+  defp fetch_property(item, property) when is_binary(item) and is_binary(property) do
+    {:ok, if(String.contains?(item, property), do: property)}
+  end
+
+  defp fetch_property(item, property) when is_binary(item) and is_integer(property) do
+    {:ok, String.at(item, property)}
+  end
+
+  defp fetch_property(item, property) when is_integer(item) and is_integer(property) do
+    {:ok, if(property < 0, do: 0, else: Bitwise.band(Bitwise.bsr(item, property), 1))}
+  end
+
+  defp fetch_property(item, property) do
+    if has_properties?(item) do
+      raise %Solid.ArgumentError{message: "cannot select the property '#{to_str(property)}'"}
+    else
+      :error
+    end
   end
 
   @doc """
   Removes any HTML tags from a string.
 
-  This mimics the regex based approach of the ruby library.
+  `<script>` and `<style>` elements and comments are removed with their content. An opening
+  without its closing is kept as it is.
 
   Output
   iex> Solid.StandardFilter.strip_html("Have <em>you</em> read <strong>Ulysses</strong>?")
@@ -1275,14 +1642,34 @@ defmodule Solid.StandardFilter do
   iex> Solid.StandardFilter.strip_html("<!-- foo bar \\n test -->test")
   "test"
   """
-  @html_blocks ~r{(<script.*?</script>)|(<!--.*?-->)|(<style.*?</style>)}s
-  @html_tags ~r|<.*?>|s
-  @spec strip_html(iodata()) :: String.t()
-  def strip_html(iodata) do
-    iodata
+  @html_blocks %{"<script" => "</script>", "<!--" => "-->", "<style" => "</style>"}
+  @html_tags %{"<" => ">"}
+  @spec strip_html(term) :: String.t()
+  def strip_html(input) do
+    input
+    |> to_str()
+    |> remove_between(@html_blocks)
     |> IO.iodata_to_binary()
-    |> String.replace(@html_blocks, "")
-    |> String.replace(@html_tags, "")
+    |> remove_between(@html_tags)
+    |> IO.iodata_to_binary()
+  end
+
+  defp remove_between(text, pairs) when pairs == %{}, do: [text]
+
+  defp remove_between(text, pairs) do
+    case :binary.match(text, Map.keys(pairs)) do
+      {start, length} ->
+        <<before::binary-size(^start), opening::binary-size(^length), rest::binary>> = text
+
+        case :binary.split(rest, pairs[opening]) do
+          [_removed, rest] -> [before | remove_between(rest, pairs)]
+          # No later opening of this kind can be closed either
+          [rest] -> [before, opening | remove_between(rest, Map.delete(pairs, opening))]
+        end
+
+      :nomatch ->
+        [text]
+    end
   end
 
   @doc """
@@ -1295,9 +1682,12 @@ defmodule Solid.StandardFilter do
   iex> Solid.StandardFilter.url_encode("Tetsuro Takara")
   "Tetsuro+Takara"
   """
-  def url_encode(iodata) do
-    iodata
-    |> IO.iodata_to_binary()
+  @spec url_encode(term) :: String.t() | nil
+  def url_encode(nil), do: nil
+
+  def url_encode(input) do
+    input
+    |> to_str()
     |> URI.encode_www_form()
   end
 
@@ -1308,10 +1698,20 @@ defmodule Solid.StandardFilter do
   iex> Solid.StandardFilter.url_decode("%27Stop%21%27+said+Fred")
   "'Stop!' said Fred"
   """
-  def url_decode(iodata) do
-    iodata
-    |> IO.iodata_to_binary()
-    |> URI.decode_www_form()
+  @spec url_decode(term) :: String.t() | nil
+  def url_decode(nil), do: nil
+
+  def url_decode(input) do
+    result =
+      input
+      |> to_str()
+      |> URI.decode_www_form()
+
+    if String.valid?(result) do
+      result
+    else
+      raise %Solid.ArgumentError{message: "invalid byte sequence in UTF-8"}
+    end
   end
 
   @doc """
@@ -1340,10 +1740,10 @@ defmodule Solid.StandardFilter do
   "1 &lt; 2 &amp; 3"
   """
   @escape_once_regex ~r{["><']|&(?!([a-zA-Z]+|(#\d+));)}
-  @spec escape_once(iodata()) :: String.t()
-  def escape_once(iodata) do
-    iodata
-    |> IO.iodata_to_binary()
+  @spec escape_once(term) :: String.t()
+  def escape_once(input) do
+    input
+    |> to_str()
     |> String.replace(@escape_once_regex, &Solid.HTML.replacements/1)
   end
 
@@ -1358,7 +1758,7 @@ defmodule Solid.StandardFilter do
   @spec base64_encode(term) :: String.t()
   def base64_encode(input) do
     input
-    |> to_string()
+    |> to_str()
     |> Base.encode64()
   end
 
@@ -1392,7 +1792,7 @@ defmodule Solid.StandardFilter do
   @spec base64_url_safe_encode(term) :: String.t()
   def base64_url_safe_encode(input) do
     input
-    |> to_string()
+    |> to_str()
     |> Base.url_encode64()
   end
 
@@ -1417,7 +1817,7 @@ defmodule Solid.StandardFilter do
   defp to_integer!(input) when is_integer(input), do: input
 
   defp to_integer!(input) when is_binary(input) do
-    String.to_integer(input)
+    input |> String.trim() |> String.to_integer()
   rescue
     _ -> raise %Solid.ArgumentError{message: "invalid integer"}
   end
@@ -1428,7 +1828,7 @@ defmodule Solid.StandardFilter do
   defp to_integer(input) when is_float(input), do: Kernel.round(input)
 
   defp to_integer(input) when is_binary(input) do
-    case Integer.parse(input) do
+    case input |> String.trim() |> Integer.parse() do
       {integer, _} -> integer
       _ -> 0
     end
@@ -1437,6 +1837,9 @@ defmodule Solid.StandardFilter do
   defp to_integer(_), do: 0
 
   @zero Decimal.new(0)
+  # Decimal exponents beyond which a value is certainly ±0.0 or ±Infinity as a float
+  @min_float_exponent -325
+  @max_float_exponent 308
 
   defp to_decimal(input) when is_binary(input) do
     # It must accept "1ABC" being integer 1
@@ -1463,20 +1866,48 @@ defmodule Solid.StandardFilter do
   defp to_decimal(%Decimal{} = input), do: input
   defp to_decimal(_input), do: @zero
 
-  defp decimal_to_float(value) do
-    cond do
-      # Infinity and NaN have no float representation on the BEAM
-      Decimal.inf?(value) or Decimal.nan?(value) ->
-        value
+  # Decimal.round/3 raises when the result has more digits than the context
+  # precision or when places is outside the exponent range. A value with no
+  # digits beyond places is already rounded. Otherwise digits are only dropped,
+  # so a precision one digit above the coefficient's (for a carry) always fits
+  defp round_decimal(value, places, mode \\ :half_up)
 
-      Decimal.integer?(value) ->
-        Decimal.to_integer(value) + 0.0
+  defp round_decimal(%Decimal{coef: coef} = value, _places, _mode) when not is_integer(coef),
+    do: value
+
+  defp round_decimal(%Decimal{exp: exp} = value, places, _mode) when exp >= -places, do: value
+
+  defp round_decimal(%Decimal{coef: coef} = value, places, mode) do
+    context = Decimal.Context.get()
+    precision = max(context.precision, byte_size(Integer.to_string(coef)) + 1)
+    context = %{context | precision: precision, emin: :infinity, emax: :infinity}
+
+    Decimal.Context.with(context, fn -> Decimal.round(value, places, mode) end)
+  end
+
+  # Infinity and NaN have no float representation on the BEAM
+  defp decimal_to_float(%Decimal{coef: coef} = value) when not is_integer(coef), do: value
+
+  # Rounds to the nearest float as IEEE 754 does: results too large for a float
+  # overflow to ±Infinity and results too small become subnormal or ±0.0
+  defp decimal_to_float(%Decimal{sign: sign, coef: coef, exp: exp}) do
+    sign_str = if sign == -1, do: "-", else: ""
+    <<first::binary-size(1), rest::binary>> = Integer.to_string(coef)
+    exponent = exp + byte_size(rest)
+
+    cond do
+      coef == 0 or exponent < @min_float_exponent ->
+        :erlang.binary_to_float(sign_str <> "0.0")
+
+      exponent > @max_float_exponent ->
+        %Decimal{sign: sign, coef: :inf}
 
       true ->
-        value
-        |> Decimal.normalize()
-        |> Decimal.to_float()
+        :erlang.binary_to_float("#{sign_str}#{first}.#{rest}0e#{exponent}")
     end
+  rescue
+    # Rounds beyond the largest float
+    ArgumentError -> %Decimal{sign: sign, coef: :inf}
   end
 
   defp try_decimal_to_integer(value) do
@@ -1486,6 +1917,11 @@ defmodule Solid.StandardFilter do
       decimal_to_float(value)
     end
   end
+
+  # NaN has no order with any number, itself included
+  defp compare_decimals(%Decimal{coef: :NaN}, _decimal), do: :unordered
+  defp compare_decimals(_decimal, %Decimal{coef: :NaN}), do: :unordered
+  defp compare_decimals(decimal1, decimal2), do: Decimal.compare(decimal1, decimal2)
 
   defp original_float?(input) when is_float(input), do: true
   defp original_float?(%Decimal{}), do: true

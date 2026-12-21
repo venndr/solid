@@ -9,6 +9,7 @@ defmodule Solid do
   @type errors :: [error]
   @type error ::
           Solid.UndefinedVariableError.t()
+          | Solid.MatcherNotImplementedError.t()
           | Solid.UndefinedFilterError.t()
           | Solid.ArgumentError.t()
           | Solid.WrongFilterArityError.t()
@@ -158,7 +159,10 @@ defmodule Solid do
 
   - `strict_filters`: if `true`, it collects an error when a filter is referenced in the template, but not built-in or provided via `custom_filters`
 
-  - `matcher_module`: a module to replace `Solid.Matcher` when resolving variables.
+  - `matcher_module`: a module to replace `Solid.Matcher` when resolving variables. It is called
+  with the scope a variable is looked up in and the variable's full path. It is asked about a loop
+  or `assign`ed variable only when that scope holds the name, and about every name in the render
+  data. See the README for an example.
 
   ## Example
 
@@ -221,7 +225,13 @@ defmodule Solid do
   end
 
   defp strict_errors?(errors, options) do
-    variable_errors? = Enum.any?(errors, &match?(%Solid.UndefinedVariableError{}, &1))
+    variable_errors? =
+      Enum.any?(errors, fn
+        %Solid.UndefinedVariableError{} -> true
+        %Solid.MatcherNotImplementedError{} -> true
+        _ -> false
+      end)
+
     filter_errors? = Enum.any?(errors, &match?(%Solid.UndefinedFilterError{}, &1))
 
     (options[:strict_variables] == true && variable_errors?) ||

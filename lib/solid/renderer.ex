@@ -86,12 +86,11 @@ defmodule Solid.Renderer do
     run(rest, vars, context, binding, opts, [output | acc])
   end
 
-  defp run([{:counter, op, key} | rest], vars, context, binding, opts, acc) do
-    value = read(context.counter_vars, key) || 0
-    {out, next} = if op == :increment, do: {value, value + 1}, else: {value - 1, value - 1}
-    context = %{context | counter_vars: Map.put(context.counter_vars, key, next)}
-    text = if is_integer(out), do: Integer.to_string(out), else: to_string(out)
-    run(rest, vars, context, binding, opts, [[text] | acc])
+  defp run([{:counter, op, key, loc} | rest], vars, context, binding, opts, acc) do
+    {output, context} =
+      Solid.Tags.CounterTag.count(op, key, read(context.counter_vars, key) || 0, loc, context)
+
+    run(rest, vars, context, binding, opts, [output | acc])
   end
 
   defp run([%BreakTag{} | _], vars, context, _, _, acc),
@@ -105,6 +104,9 @@ defmodule Solid.Renderer do
     try do
       value(expr, vars, context, binding)
     catch
+      {:filter_error, error} when elem(operation, 0) == :set ->
+        run(rest, vars, Context.put_errors(context, error), binding, opts, [[] | acc])
+
       {:filter_error, error} ->
         context = Context.put_errors(context, error)
         emit(operation, Exception.message(error), rest, vars, context, binding, opts, acc)
@@ -296,8 +298,8 @@ defmodule Solid.Renderer do
       UndefinedFunctionError ->
         throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
 
-      ArgumentError ->
-        v
+      e in ArgumentError ->
+        throw({:filter_error, %Solid.ArgumentError{message: Exception.message(e), loc: loc}})
     end
   end
 
@@ -321,8 +323,8 @@ defmodule Solid.Renderer do
       UndefinedFunctionError ->
         throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
 
-      ArgumentError ->
-        v
+      e in ArgumentError ->
+        throw({:filter_error, %Solid.ArgumentError{message: Exception.message(e), loc: loc}})
     end
   end
 
@@ -345,8 +347,8 @@ defmodule Solid.Renderer do
     UndefinedFunctionError ->
       throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
 
-    ArgumentError ->
-      a
+    e in ArgumentError ->
+      throw({:filter_error, %Solid.ArgumentError{message: Exception.message(e), loc: loc}})
   end
 
   # Check the whole path at each scope: a missing or nil field can fall
@@ -360,16 +362,41 @@ defmodule Solid.Renderer do
     end
   end
 
+  # A missing implementation stops the search. Only a genuine miss or a
+  # nil match may expose a binding in the next scope.
   defp lookup_item(item, key, keys, vars, context) do
-    with nil <- access(item, keys),
-         nil <- fetch(vars, key, keys),
-         do: fetch(context.counter_vars, key, keys)
+    case scoped(item, keys) do
+      :next -> lookup_vars(key, keys, vars, context)
+      {:ok, value} -> value
+    end
   end
 
   defp lookup(key, keys, vars, context) do
-    with nil <- fetch(context.iteration_vars, key, keys),
-         nil <- fetch(vars, key, keys) do
-      fetch(context.counter_vars, key, keys)
+    case context.iteration_vars do
+      %{^key => item} -> lookup_item(item, key, keys, vars, context)
+      _ -> lookup_vars(key, keys, vars, context)
+    end
+  end
+
+  defp lookup_vars(key, keys, vars, context) do
+    case vars do
+      %{^key => item} ->
+        case scoped(item, keys) do
+          :next -> fetch(context.counter_vars, key, keys)
+          {:ok, value} -> value
+        end
+
+      _ ->
+        fetch(context.counter_vars, key, keys)
+    end
+  end
+
+  defp scoped(item, keys) do
+    case Solid.Matcher.match(item, keys) do
+      {:ok, nil} -> :next
+      {:ok, value} -> {:ok, value}
+      {:error, {:protocol_not_implemented, _}} -> {:ok, nil}
+      _ -> :next
     end
   end
 

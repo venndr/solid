@@ -80,10 +80,20 @@ defmodule Solid.ConditionExpression do
           {:ok, boolean, Context.t()} | {:error, Exception.t(), Context.t()}
   def eval(%BinaryCondition{} = condition, context, options) do
     {:ok, left_argument, context} =
-      Argument.get(condition.left_argument, context, condition.left_argument_filters, options)
+      Argument.get_operand(
+        condition.left_argument,
+        context,
+        condition.left_argument_filters,
+        options
+      )
 
     {:ok, right_argument, context} =
-      Argument.get(condition.right_argument, context, condition.right_argument_filters, options)
+      Argument.get_operand(
+        condition.right_argument,
+        context,
+        condition.right_argument_filters,
+        options
+      )
 
     case BinaryCondition.eval({left_argument, condition.operator, right_argument}) do
       {:ok, result} -> eval_child_condition(result, condition, context, options)
@@ -101,18 +111,9 @@ defmodule Solid.ConditionExpression do
 
   defp eval_child_condition(left_side, condition, context, options) do
     case condition.child_condition do
-      {:and, child_condition} ->
-        with {:ok, result, context} <- eval(child_condition, context, options) do
-          {:ok, left_side and result, context}
-        end
-
-      {:or, child_condition} ->
-        with {:ok, result, context} = eval(child_condition, context, options) do
-          {:ok, left_side or result, context}
-        end
-
-      nil ->
-        {:ok, left_side, context}
+      {:and, child_condition} when left_side -> eval(child_condition, context, options)
+      {:or, child_condition} when not left_side -> eval(child_condition, context, options)
+      _ -> {:ok, left_side, context}
     end
   end
 

@@ -28,7 +28,9 @@ defmodule Solid.RenderPlan do
 
   # Use only functions exported by the library. Template input never creates
   # atoms or code, and external captures work with Macro.escape in ~LIQUID.
-  @filters (for {name, arity} <- StandardFilter.__info__(:functions), name != :apply, into: %{} do
+  @filters (for {name, arity} <- StandardFilter.__info__(:functions),
+                name not in [:apply, :undefined_call_error],
+                into: %{} do
               fun = Function.capture(StandardFilter, name, arity)
               {{Atom.to_string(name), arity}, if(arity == 2, do: {name, fun}, else: fun)}
             end)
@@ -195,9 +197,9 @@ defmodule Solid.RenderPlan do
   defp entry(%InlineCommentTag{}), do: {:emit, []}
   defp entry(%RawTag{text: text}), do: {:emit, [text]}
 
-  defp entry(%CounterTag{operation: op, argument: %Variable{original_name: key}})
+  defp entry(%CounterTag{operation: op, loc: loc, argument: %Variable{original_name: key}})
        when key not in ["first", "size"],
-       do: {:counter, op, key}
+       do: {:counter, op, key, loc}
 
   defp entry(%CycleTag{name: nil, values: values} = tag) do
     if Enum.all?(values, &match?(%Literal{value: v} when is_binary(v), &1)) do
@@ -378,8 +380,8 @@ defmodule Solid.RenderPlan do
            right_argument_filters: []
          } = condition
        ) do
-    with left when left != :unsupported <- argument(condition.left_argument),
-         right when right != :unsupported <- argument(condition.right_argument) do
+    with left when left != :unsupported <- operand(condition.left_argument),
+         right when right != :unsupported <- operand(condition.right_argument) do
       {:compare, left, condition.operator, right, condition.loc}
     end
   end
@@ -393,6 +395,12 @@ defmodule Solid.RenderPlan do
     end
   end
 
+  # Only operands preserve the blank and empty sentinels. An assignment,
+  # filter input or case subject sees an ordinary empty string.
+  defp operand(%Literal{value: value}), do: value
+  defp operand(arg), do: argument(arg)
+
+  defp argument(%Literal{value: %struct{}}) when struct in [Literal.Blank, Literal.Empty], do: ""
   defp argument(%Literal{value: value}), do: value
 
   # Map.first and Map.size are virtual properties even when the map has no
