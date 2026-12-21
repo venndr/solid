@@ -104,36 +104,34 @@ defmodule Solid.Tags.RenderTag do
       end
     end
 
-    defp do_render(tag, template_str, cache_module, context, options) do
-      cache_key = cache_key(template_str)
+    defp fetch_template(source, Solid.Caching.NoCache, options), do: Solid.parse(source, options)
 
-      result =
-        case cache_module.get(cache_key) do
-          {:ok, cached_template} ->
-            {:ok, cached_template}
+    defp fetch_template(source, cache_module, options) do
+      key = cache_key(source)
 
-          {:error, :not_found} ->
-            parse_and_cache_partial(template_str, options, cache_key, cache_module)
-        end
+      case cache_module.get(key) do
+        {:ok, _} = cached -> cached
+        {:error, :not_found} -> parse_and_cache_partial(source, options, key, cache_module)
+      end
+    end
 
-      case result do
+    defp do_render(tag, source, cache_module, context, options) do
+      case fetch_template(source, cache_module, options) do
         {:ok, template} ->
           {inner_contexts, context} = build_contexts(tag.arguments, context, options)
 
-          {rendered_text, context} =
-            Enum.reduce(inner_contexts, {[], context}, fn inner_context, {result, context} ->
-              case Solid.render(template, inner_context, options) do
-                {:ok, rendered_text, errors} ->
-                  {[rendered_text | result],
-                   Solid.Context.put_errors(context, Enum.reverse(errors))}
+          Enum.map_reduce(inner_contexts, context, fn inner_context, context ->
+            case Solid.render(template, inner_context, options) do
+              {:ok, text, []} ->
+                {text, context}
 
-                {:error, errors, rendered_text} ->
-                  {[rendered_text | result],
-                   Solid.Context.put_errors(context, Enum.reverse(errors))}
-              end
-            end)
+              {:ok, text, errors} ->
+                {text, Solid.Context.put_errors(context, Enum.reverse(errors))}
 
-          {Enum.reverse(rendered_text), context}
+              {:error, errors, text} ->
+                {text, Solid.Context.put_errors(context, Enum.reverse(errors))}
+            end
+          end)
 
         {:error, exception} ->
           {[], Solid.Context.put_errors(context, [exception])}

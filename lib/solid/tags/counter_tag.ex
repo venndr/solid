@@ -32,10 +32,8 @@ defmodule Solid.Tags.CounterTag do
 
   defimpl Solid.Renderable do
     def render(%Solid.Tags.CounterTag{operation: :increment} = tag, context, _options) do
-      key = to_string(tag.argument)
-      value = Solid.Context.get_counter(context, [key])
-
-      value = value || 0
+      key = key(tag.argument)
+      value = Solid.Context.get_counter(context, [key]) || 0
 
       context = %{context | counter_vars: Map.put(context.counter_vars, key, value + 1)}
 
@@ -43,14 +41,15 @@ defmodule Solid.Tags.CounterTag do
     end
 
     def render(%Solid.Tags.CounterTag{operation: :decrement} = tag, context, _options) do
-      key = to_string(tag.argument)
-      value = Solid.Context.get_counter(context, [key])
-
-      value = (value || 0) - 1
+      key = key(tag.argument)
+      value = (Solid.Context.get_counter(context, [key]) || 0) - 1
 
       context = %{context | counter_vars: Map.put(context.counter_vars, key, value)}
 
       {[to_string(value)], context}
     end
+
+    defp key(%Solid.Variable{original_name: name}), do: name
+    defp key(other), do: to_string(other)
   end
 end

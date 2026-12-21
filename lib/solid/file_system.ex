@@ -82,16 +82,22 @@ defmodule Solid.LocalFileSystem do
   @impl true
   def read_template_file(template_path, file_system) do
     with {:ok, full_path} <- full_path(template_path, file_system) do
-      if File.exists?(full_path) do
-        {:ok, File.read!(full_path)}
-      else
-        {:error, %Solid.FileSystem.Error{reason: "No such template '#{template_path}'"}}
+      case File.read(full_path) do
+        {:ok, _} = success ->
+          success
+
+        {:error, reason} ->
+          if File.exists?(full_path) do
+            raise File.Error, reason: reason, action: "read file", path: full_path
+          else
+            {:error, %Solid.FileSystem.Error{reason: "No such template '#{template_path}'"}}
+          end
       end
     end
   end
 
   defp full_path(template_path, file_system) do
-    if String.match?(template_path, Regex.compile!("^[^./][a-zA-Z0-9_/-]+$")) do
+    if String.match?(template_path, ~r{^[^./][a-zA-Z0-9_/-]+$}) do
       template_name = String.replace(file_system.pattern, "%s", Path.basename(template_path))
 
       full_path =

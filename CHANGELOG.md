@@ -9,6 +9,9 @@
 
 ## Performance
 
+* Prepare lookups, built-in filters and simple loops when parsing a template
+  to reduce repeated work and allocations during rendering
+* Speed up string filters on ASCII text while preserving Unicode grapheme boundaries
 * Optimise lexing further: tag names, identifiers, numbers and strings are now sliced
   out of the input with `binary_part/3` instead of accumulating and reversing a byte
   buffer for every token

@@ -1,0 +1,276 @@
+defmodule Solid.Renderer do
+  @moduledoc false
+
+  alias Solid.{Argument, BinaryCondition, Context, Object, Renderable, StandardFilter, Text}
+  alias Solid.Tags.ForTag
+
+  # Run prepared instructions and raw parse tree entries in the same pass.
+  # Keep assigns outside the context until a tag or caller can observe them.
+  @spec render(list(), Context.t(), keyword()) :: {iolist(), Context.t()}
+  def render(entries, context, options) do
+    {output, vars, context} = run(entries, context.vars, context, nil, options, [])
+    {output, %{context | vars: vars}}
+  end
+
+  # Only fully prepared loops without references to forloop use this path.
+  # Passing the current binding directly avoids two map updates per item.
+  def render_items(values, key, entries, context, opts) do
+    items(values, key, entries, context.vars, context, opts, [])
+  end
+
+  defp items([], _, _, vars, context, _, acc), do: {:lists.reverse(acc), %{context | vars: vars}}
+
+  defp items([item | rest], key, body, vars, context, opts, acc) do
+    {row, vars, context} = run(body, vars, context, {key, item}, opts, [])
+    items(rest, key, body, vars, context, opts, [row | acc])
+  end
+
+  defp run([], vars, context, _binding, _opts, []), do: {[], vars, context}
+  defp run([], vars, context, _binding, _opts, [_] = acc), do: {acc, vars, context}
+  defp run([], vars, context, _binding, _opts, acc), do: {:lists.reverse(acc), vars, context}
+
+  defp run([text | rest], vars, context, binding, opts, acc) when is_binary(text) do
+    run(rest, vars, context, binding, opts, [text | acc])
+  end
+
+  defp run([{operation, expr} | rest], vars, context, binding, opts, acc)
+       when operation in [:out, :echo] or elem(operation, 0) == :set do
+    try do
+      value(expr, vars, context, binding)
+    catch
+      {:filter_error, error} ->
+        context = Context.put_errors(context, error)
+        emit(operation, Exception.message(error), rest, vars, context, binding, opts, acc)
+    else
+      value -> emit(operation, value, rest, vars, context, binding, opts, acc)
+    end
+  end
+
+  defp run([%Text{text: text} | rest], vars, context, binding, opts, acc) do
+    run(rest, vars, context, binding, opts, [text | acc])
+  end
+
+  defp run([entry | rest], vars, context, binding, opts, acc) do
+    {result, vars, context} =
+      try do
+        case entry do
+          {:branch, test, yes, no} ->
+            {body, context} = branch(test, yes, no, vars, context, binding)
+
+            case body do
+              [] -> {[], vars, context}
+              [text] when is_binary(text) -> {body, vars, context}
+              _ -> run(body, vars, context, binding, opts, [])
+            end
+
+          _ ->
+            {result, context} = do_render(entry, %{context | vars: vars}, opts)
+            {result, context.vars, context}
+        end
+      catch
+        {exp, result, context} when exp in [:break_exp, :continue_exp] ->
+          throw({exp, :lists.reverse([result | acc]), context})
+      end
+
+    run(rest, vars, context, binding, opts, [result | acc])
+  end
+
+  @compile {:inline, emit: 8}
+  defp emit(:out, value, rest, vars, context, binding, opts, acc),
+    do: run(rest, vars, context, binding, opts, [Argument.stringify!(value) | acc])
+
+  defp emit(:echo, value, rest, vars, context, binding, opts, acc),
+    do: run(rest, vars, context, binding, opts, [[Argument.stringify!(value)] | acc])
+
+  defp emit({:set, name}, value, rest, vars, context, binding, opts, acc),
+    do: run(rest, Map.put(vars, name, value), context, binding, opts, [[] | acc])
+
+  defp do_render(%Object{argument: arg, filters: filters}, context, options) do
+    {:ok, result, context} = Argument.render(arg, context, filters, options)
+    {result, context}
+  end
+
+  defp do_render(tag, context, options) when is_struct(tag) do
+    case Renderable.render(tag, context, options) do
+      {[], _} = rendered -> rendered
+      {[value], _} = rendered when is_binary(value) -> rendered
+      # ForTag returns rendered rows or the entries from its unrendered else block.
+      {[row | _], _} = rendered when is_struct(tag, ForTag) and is_list(row) -> rendered
+      {result, context} -> render(List.wrap(result), context, options)
+    end
+  end
+
+  defp do_render(iolist, context, _options), do: {iolist, context}
+
+  defp branch({:truthy, arg}, yes, no, vars, context, binding) do
+    if value(arg, vars, context, binding), do: {yes, context}, else: {no, context}
+  end
+
+  defp branch({:compare, left, op, right, loc}, yes, no, vars, context, binding) do
+    case BinaryCondition.eval(
+           {value(left, vars, context, binding), op, value(right, vars, context, binding)}
+         ) do
+      {:ok, true} ->
+        {yes, context}
+
+      {:ok, false} ->
+        {no, context}
+
+      {:error, reason} ->
+        error = %Solid.ArgumentError{message: reason, loc: loc}
+        {[Exception.message(error)], Context.put_errors(context, error)}
+    end
+  end
+
+  defguardp plain(value)
+            when is_binary(value) or is_number(value) or is_atom(value) or is_list(value) or
+                   is_tuple(value) or (is_map(value) and not is_struct(value))
+
+  defp value(literal, _, _, _) when not is_tuple(literal), do: literal
+
+  defp value({:get, key, []}, _vars, _context, {key, item}) when plain(item) and not is_nil(item),
+    do: item
+
+  defp value({:get, key, [field] = path}, vars, context, {key, item}) do
+    case item do
+      %{^field => value} when not is_struct(item) and plain(value) and not is_nil(value) -> value
+      _ -> lookup_item(item, key, path, vars, context)
+    end
+  end
+
+  defp value({:get, key, keys}, vars, context, {key, item}),
+    do: lookup_item(item, key, keys, vars, context)
+
+  defp value({:get, key, []}, vars, context, _binding) do
+    with nil <- read(context.iteration_vars, key),
+         nil <- read(vars, key),
+         do: read(context.counter_vars, key)
+  end
+
+  defp value({:get, key, [field] = path}, vars, context, _binding) do
+    case context.iteration_vars do
+      %{^key => %{^field => value} = item}
+      when not is_struct(item) and plain(value) and not is_nil(value) ->
+        value
+
+      _ ->
+        lookup(key, path, vars, context)
+    end
+  end
+
+  defp value({:get, key, keys}, vars, context, _binding), do: lookup(key, keys, vars, context)
+
+  defp value({:index, key, index}, vars, context, binding) do
+    value({:get, key, [value(index, vars, context, binding)]}, vars, context, binding)
+  end
+
+  # Evaluate arguments before calling a filter. Only exceptions from the
+  # filter itself are converted to Liquid errors.
+  defp value({:call, fun, loc, input}, vars, context, binding) do
+    v = value(input, vars, context, binding)
+
+    try do
+      fun.(v)
+    rescue
+      e in Solid.ArgumentError ->
+        throw({:filter_error, %{e | loc: loc}})
+
+      UndefinedFunctionError ->
+        throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
+
+      ArgumentError ->
+        v
+    end
+  end
+
+  defp value({:call, fun, loc, input, arg}, vars, context, binding) do
+    v = value(input, vars, context, binding)
+    a = value(arg, vars, context, binding)
+    binary_filter(fun, loc, v, a)
+  end
+
+  defp value({:call, fun, loc, input, arg1, arg2}, vars, context, binding) do
+    v = value(input, vars, context, binding)
+    a = value(arg1, vars, context, binding)
+    b = value(arg2, vars, context, binding)
+
+    try do
+      fun.(v, a, b)
+    rescue
+      e in Solid.ArgumentError ->
+        throw({:filter_error, %{e | loc: loc}})
+
+      UndefinedFunctionError ->
+        throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
+
+      ArgumentError ->
+        v
+    end
+  end
+
+  @compile {:inline, binary_filter: 4}
+  defp binary_filter({:append, _}, _, a, b) when is_binary(a) and is_binary(b), do: a <> b
+  defp binary_filter({:prepend, _}, _, a, b) when is_binary(a) and is_binary(b), do: b <> a
+  defp binary_filter({:plus, _}, _, a, b) when is_integer(a) and is_integer(b), do: a + b
+  defp binary_filter({:minus, _}, _, a, b) when is_integer(a) and is_integer(b), do: a - b
+  defp binary_filter({:times, _}, _, a, b) when is_integer(a) and is_integer(b), do: a * b
+
+  defp binary_filter({:modulo, _}, _, a, b) when is_integer(a) and is_integer(b) and b != 0,
+    do: Integer.mod(a, b)
+
+  defp binary_filter({_, fun}, loc, a, b) do
+    fun.(a, b)
+  rescue
+    e in Solid.ArgumentError ->
+      throw({:filter_error, %{e | loc: loc}})
+
+    UndefinedFunctionError ->
+      throw({:filter_error, StandardFilter.undefined_call_error(fun, loc)})
+
+    ArgumentError ->
+      a
+  end
+
+  # Check the whole path at each scope: a missing or nil field can fall
+  # through to a value on a different object of the same name.
+  @compile {:inline, read: 2, fetch: 3}
+  defp read(data, key) do
+    case data do
+      %{^key => value} when plain(value) -> value
+      %{^key => value} -> access(value, [])
+      _ -> nil
+    end
+  end
+
+  defp lookup_item(item, key, keys, vars, context) do
+    with nil <- access(item, keys),
+         nil <- fetch(vars, key, keys),
+         do: fetch(context.counter_vars, key, keys)
+  end
+
+  defp lookup(key, keys, vars, context) do
+    with nil <- fetch(context.iteration_vars, key, keys),
+         nil <- fetch(vars, key, keys) do
+      fetch(context.counter_vars, key, keys)
+    end
+  end
+
+  defp fetch(data, key, keys) do
+    case data do
+      %{^key => value} -> access(value, keys)
+      _ -> nil
+    end
+  end
+
+  defp access(value, []) when plain(value), do: value
+
+  defp access(data, [key | keys]) when is_map_key(data, key) and not is_struct(data),
+    do: access(:erlang.map_get(key, data), keys)
+
+  defp access(value, keys) do
+    case Solid.Matcher.match(value, keys) do
+      {:ok, result} -> result
+      _ -> nil
+    end
+  end
+end

@@ -22,6 +22,8 @@ defmodule Solid.Context do
         }
   @type scope :: :counter_vars | :vars | :iteration_vars
 
+  def put_errors(context, []), do: context
+
   def put_errors(context, errors) when is_list(errors) do
     %{context | errors: errors ++ context.errors}
   end
@@ -37,38 +39,44 @@ defmodule Solid.Context do
   """
   @spec get_in(t, Variable.t(), [scope], keyword) ::
           {:ok, term, t} | {:error, {:not_found, [term()]}, t}
-  def get_in(context, variable, scopes, opts \\ []) do
-    {keys, context} =
-      Enum.reduce(variable.accesses, {[], context}, fn access, {keys, context} ->
-        case access do
-          %AccessLiteral{value: value} ->
-            {[value | keys], context}
+  def get_in(context, variable, scopes, opts \\ [])
 
-          %AccessVariable{variable: access_variable} ->
-            {:ok, v, context} = Argument.get(access_variable, context, [], opts)
+  def get_in(context, %Variable{identifier: id, accesses: []}, scopes, _opts)
+      when is_binary(id) do
+    get_from_scopes(scopes, context, [id], :not_found)
+  end
 
-            {[v | keys], context}
-        end
-      end)
+  def get_in(
+        context,
+        %Variable{identifier: id, accesses: [%AccessLiteral{value: key}]},
+        scopes,
+        _opts
+      )
+      when is_binary(id) do
+    get_from_scopes(scopes, context, [id, key], :not_found)
+  end
 
-    # This exists here for the case when there is no initial identifier like:
-    # {{ [foo] }}
-    # In this case we start directly on the context vars
-    keys =
-      if variable.identifier do
-        [variable.identifier | Enum.reverse(keys)]
-      else
-        Enum.reverse(keys)
-      end
+  def get_in(context, variable, scopes, opts) do
+    {keys, context} = resolve_accesses(variable.accesses, [], context, opts)
+    # A leading bracket ({{ [foo] }}) starts directly on the scope map.
+    keys = if variable.identifier, do: [variable.identifier | keys], else: keys
+    get_from_scopes(scopes, context, keys, :not_found)
+  end
 
-    result = get_from_scope(context, scopes, keys)
+  defp resolve_accesses([], keys, context, _opts), do: {:lists.reverse(keys), context}
 
-    Tuple.insert_at(result, 2, context)
+  defp resolve_accesses([%AccessLiteral{value: value} | rest], keys, context, opts) do
+    resolve_accesses(rest, [value | keys], context, opts)
+  end
+
+  defp resolve_accesses([%AccessVariable{variable: access_variable} | rest], keys, context, opts) do
+    {:ok, v, context} = Argument.get(access_variable, context, [], opts)
+    resolve_accesses(rest, [v | keys], context, opts)
   end
 
   @spec get_counter(t, [String.t()]) :: term | nil
   def get_counter(context, name) do
-    case get_from_scope(context, :counter_vars, name) do
+    case context.matcher_module.match(context.counter_vars, name) do
       {:ok, value} -> value
       {:error, :not_found} -> nil
     end
@@ -85,9 +93,7 @@ defmodule Solid.Context do
   defp cycle_slug(%AccessVariable{variable: variable}), do: "av:#{variable}"
 
   defp cycle_slug(list) when is_list(list) do
-    list
-    |> Enum.map(&cycle_slug/1)
-    |> Enum.join(",")
+    Enum.map_join(list, ",", &cycle_slug/1)
   end
 
   @doc """
@@ -124,40 +130,41 @@ defmodule Solid.Context do
     end
   end
 
-  defp cycle_to_map(cycle) do
-    cycle
-    |> Enum.with_index()
-    |> Enum.into(%{}, fn {value, index} -> {index, value} end)
-  end
+  defp cycle_to_map(cycle), do: cycle_to_map(cycle, 0, %{})
+  defp cycle_to_map([], _index, acc), do: acc
 
-  defp get_from_scope(context, scopes, variable) when is_list(scopes) do
-    get_from_scopes(scopes, context, variable, :not_found)
-  end
-
-  defp get_from_scope(context, :vars, variable) do
-    context.matcher_module.match(context.vars, variable)
-  end
-
-  defp get_from_scope(context, :counter_vars, variable) do
-    context.matcher_module.match(context.counter_vars, variable)
-  end
-
-  defp get_from_scope(context, :iteration_vars, variable) do
-    context.matcher_module.match(context.iteration_vars, variable)
-  end
+  defp cycle_to_map([value | rest], index, acc),
+    do: cycle_to_map(rest, index + 1, Map.put(acc, index, value))
 
   # Walk scopes in priority order, returning the first non-nil match. A nil
   # match only wins if no lower-priority scope holds a non-nil value.
-  defp get_from_scopes([], _context, variable, :not_found),
-    do: {:error, {:not_found, variable}}
+  defp get_from_scopes(scope, context, variable, :not_found)
+       when scope in [:vars, :iteration_vars, :counter_vars] do
+    Tuple.insert_at(
+      match_scope(context.matcher_module, Map.fetch!(context, scope), variable),
+      2,
+      context
+    )
+  end
 
-  defp get_from_scopes([], _context, _variable, :nil_found), do: {:ok, nil}
+  defp get_from_scopes([], context, variable, :not_found),
+    do: {:error, {:not_found, variable}, context}
 
-  defp get_from_scopes([scope | scopes], context, variable, found) do
-    case get_from_scope(context, scope, variable) do
+  defp get_from_scopes([], context, _variable, :nil_found), do: {:ok, nil, context}
+
+  defp get_from_scopes([scope | scopes], context, variable, found)
+       when scope in [:vars, :iteration_vars, :counter_vars] do
+    data = Map.fetch!(context, scope)
+
+    case match_scope(context.matcher_module, data, variable) do
       {:ok, nil} -> get_from_scopes(scopes, context, variable, :nil_found)
-      {:ok, value} -> {:ok, value}
+      {:ok, value} -> {:ok, value, context}
       _error -> get_from_scopes(scopes, context, variable, found)
     end
   end
+
+  defp match_scope(Solid.Matcher, data, keys) when is_map(data) and not is_struct(data),
+    do: Solid.Matcher.Map.match(data, keys)
+
+  defp match_scope(matcher, data, keys), do: matcher.match(data, keys)
 end

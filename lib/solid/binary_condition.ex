@@ -96,6 +96,10 @@ defmodule Solid.BinaryCondition do
     {:error, "comparison of Float with String failed"}
   end
 
-  def eval({v1, :<>, v2}), do: {:ok, apply(Kernel, :!=, [v1, v2])}
-  def eval({v1, op, v2}), do: {:ok, apply(Kernel, op, [v1, v2])}
+  def eval({v1, :==, v2}), do: {:ok, v1 == v2}
+  def eval({v1, op, v2}) when op in @not_equal_operators, do: {:ok, v1 != v2}
+  def eval({v1, :<, v2}), do: {:ok, v1 < v2}
+  def eval({v1, :<=, v2}), do: {:ok, v1 <= v2}
+  def eval({v1, :>, v2}), do: {:ok, v1 > v2}
+  def eval({v1, :>=, v2}), do: {:ok, v1 >= v2}
 end

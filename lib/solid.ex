@@ -4,7 +4,7 @@ defmodule Solid do
   strict parsing.
   """
 
-  alias Solid.{Context, Object, Parser, Text}
+  alias Solid.{Context, Parser, Renderer, RenderPlan}
 
   @type errors :: [error]
   @type error ::
@@ -16,10 +16,21 @@ defmodule Solid do
           | Solid.TemplateError.t()
 
   defmodule Template do
-    @type t :: %__MODULE__{parsed_template: Parser.parse_tree(), tags: %{String.t() => module}}
+    @moduledoc """
+    A compiled template returned by `Solid.parse/2` or `Solid.parse!/2`.
+
+    Reuse the template with different data and options in `Solid.render/3`.
+    Treat its fields as internal and parse the source again if it changes.
+    """
+
+    @type t :: %__MODULE__{
+            parsed_template: Parser.parse_tree(),
+            plan: RenderPlan.t() | nil,
+            tags: %{String.t() => module}
+          }
 
     @enforce_keys [:parsed_template]
-    defstruct [:parsed_template, tags: Solid.Tag.default_tags()]
+    defstruct [:parsed_template, :plan, tags: Solid.Tag.default_tags()]
   end
 
   defmodule RenderError do
@@ -92,11 +103,9 @@ defmodule Solid do
   @spec parse(binary, keyword) :: {:ok, Template.t()} | {:error, TemplateError.t()}
   def parse(text, opts \\ []) do
     with {:ok, parse_tree} <- Parser.parse(text, opts) do
-      {:ok,
-       %Template{
-         parsed_template: parse_tree,
-         tags: Keyword.get(opts, :tags, Solid.Tag.default_tags())
-       }}
+      tags = Keyword.get(opts, :tags, Solid.Tag.default_tags())
+      plan = if tags == Solid.Tag.default_tags(), do: RenderPlan.compile(parse_tree)
+      {:ok, %Template{parsed_template: parse_tree, plan: plan, tags: tags}}
     else
       {:error, errors} ->
         lines = String.splitter(text, "\n")
@@ -152,7 +161,12 @@ defmodule Solid do
   @spec render(Parser.parse_tree(), Context.t(), keyword) :: {iolist, Context.t()}
   def render(template_or_text, values, options \\ [])
 
-  def render(%Template{parsed_template: parse_tree, tags: tags}, context = %Context{}, options) do
+  def render(%Template{parsed_template: [%Solid.Text{text: text}]}, values, _options)
+      when not is_struct(values, Context) or values.errors == [] do
+    {:ok, [text], []}
+  end
+
+  def render(%Template{tags: tags} = template, context = %Context{}, options) do
     matcher_module = Keyword.get(options, :matcher_module, Solid.Matcher)
     context = %{context | matcher_module: matcher_module, tags: tags}
 
@@ -162,7 +176,8 @@ defmodule Solid do
         Application.get_env(:solid, :custom_filters, Solid.StandardFilter)
       end)
 
-    {result, context} = render(parse_tree, context, options)
+    entries = RenderPlan.select(template, context, options)
+    {result, context} = Renderer.render(entries, context, options)
 
     process_result(result, context, options)
   catch
@@ -171,45 +186,14 @@ defmodule Solid do
   end
 
   def render(%Template{} = template, hash, options) do
-    matcher_module = Keyword.get(options, :matcher_module, Solid.Matcher)
-    context = %Context{counter_vars: hash, matcher_module: matcher_module}
-
-    render(template, context, options)
+    render(template, %Context{counter_vars: hash}, options)
   end
 
   def render(text, context = %Context{}, options) do
-    {result, context} =
-      Enum.reduce(List.wrap(text), {[], context}, fn entry, {acc, context} ->
-        try do
-          {result, context} = do_render(entry, context, options)
-          {[result | acc], context}
-        catch
-          {:break_exp, result, context} ->
-            throw({:break_exp, Enum.reverse([result | acc]), context})
-
-          {:continue_exp, result, context} ->
-            throw({:continue_exp, Enum.reverse([result | acc]), context})
-        end
-      end)
-
-    {Enum.reverse(result), context}
+    Renderer.render(List.wrap(text), context, options)
   end
 
-  # Optimisation for object and text to avoid extra render calls
-  defp do_render(renderable, context, options)
-       when is_struct(renderable, Text) or is_struct(renderable, Object) do
-    Solid.Renderable.render(renderable, context, options)
-  end
-
-  defp do_render(tag, context, options) when is_struct(tag) do
-    {result, context} = Solid.Renderable.render(tag, context, options)
-
-    render(result, context, options)
-  end
-
-  defp do_render(iolist, context, _options) do
-    {iolist, context}
-  end
+  defp process_result(result, %{errors: []}, _options), do: {:ok, result, []}
 
   defp process_result(result, context, options) do
     if strict_errors?(context.errors, options) do

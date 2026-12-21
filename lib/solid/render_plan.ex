@@ -1,0 +1,207 @@
+defmodule Solid.RenderPlan do
+  @moduledoc false
+
+  # Keep the original parse tree available for custom matchers, strict error
+  # reporting and filter overrides. Prepared entries resolve only syntax and
+  # built-in filter arities. Their values always come from the current render.
+  alias Solid.{AccessLiteral, AccessVariable, Literal, Object, StandardFilter, Text, Variable}
+  alias Solid.Tags.{AssignTag, CaptureTag, CaseTag, EchoTag, ForTag, IfTag, TablerowTag}
+
+  @type t :: [term()]
+
+  # Use only functions exported by the library. Template input never creates
+  # atoms or code, and external captures work with Macro.escape in ~LIQUID.
+  @filters (for {name, arity} <- StandardFilter.__info__(:functions), name != :apply, into: %{} do
+              fun = Function.capture(StandardFilter, name, arity)
+              {{Atom.to_string(name), arity}, if(arity == 2, do: {name, fun}, else: fun)}
+            end)
+
+  @names Map.new(StandardFilter.__info__(:functions), fn {name, _} -> {name, true} end)
+
+  defguardp ordinary_map(value) when is_map(value) and not is_struct(value)
+
+  # Prepared lookups handle numbers directly. An application can implement
+  # the matcher protocol for Integer or Float, so check both before selecting.
+  def select(%{plan: plan, parsed_template: tree}, context, opts)
+      when is_list(plan) and context.matcher_module == Solid.Matcher and
+             ordinary_map(context.counter_vars) and ordinary_map(context.vars) and
+             ordinary_map(context.iteration_vars) do
+    if !opts[:strict_variables] and !opts[:strict_filters] and !Keyword.has_key?(opts, :scopes) and
+         standard_filters?(opts[:custom_filters]) and
+         Solid.Matcher.impl_for(0) == Solid.Matcher.Any and
+         Solid.Matcher.impl_for(0.0) == Solid.Matcher.Any do
+      plan
+    else
+      tree
+    end
+  end
+
+  def select(template, _, _), do: template.parsed_template
+
+  defp standard_filters?(StandardFilter), do: true
+
+  # A module exporting a built-in name, even with a different arity, can
+  # override it. Leave callbacks and unloaded modules to normal dispatch.
+  defp standard_filters?(module) when is_atom(module) do
+    function_exported?(module, :__info__, 1) and
+      not Enum.any?(module.__info__(:functions), fn {name, _} -> is_map_key(@names, name) end)
+  end
+
+  defp standard_filters?(_), do: false
+
+  @spec compile(Solid.Parser.parse_tree()) :: t() | nil
+  def compile([%Text{}]), do: nil
+  def compile([%Object{filters: []}]), do: nil
+  def compile(entries), do: body(entries)
+
+  defp body(entries), do: Enum.map(entries, &entry/1)
+  defp entry(%Text{text: text}), do: text
+  defp entry(%Object{} = object), do: expression(:out, object, object)
+  defp entry(%EchoTag{object: object} = tag), do: expression(:echo, object, tag)
+
+  defp entry(%AssignTag{argument: %Variable{original_name: name}, object: object} = tag),
+    do: expression({:set, name}, object, tag)
+
+  defp entry(%CaptureTag{argument: %Variable{original_name: name}, body: [%Text{text: text}]}),
+    do: {{:set, name}, text}
+
+  defp entry(%CaptureTag{} = tag), do: %{tag | body: body(tag.body)}
+
+  defp entry(%CaseTag{} = tag) do
+    cases = Enum.map(tag.cases, fn {args, entries} -> {args, body(entries)} end)
+    %{tag | cases: cases}
+  end
+
+  defp entry(%TablerowTag{} = tag), do: %{tag | body: body(tag.body)}
+
+  defp entry(%IfTag{elsifs: []} = tag) do
+    yes = body(tag.body)
+    no = body(tag.else_body)
+
+    case condition(tag.condition) do
+      :unsupported -> %{tag | body: yes, else_body: no}
+      test when tag.tag_name == :if -> {:branch, test, yes, no}
+      test -> {:branch, test, no, yes}
+    end
+  end
+
+  defp entry(%IfTag{} = tag) do
+    elsifs = Enum.map(tag.elsifs, fn {condition, entries} -> {condition, body(entries)} end)
+    %{tag | body: body(tag.body), elsifs: elsifs, else_body: body(tag.else_body)}
+  end
+
+  defp entry(%ForTag{} = tag) do
+    entries = body(tag.body)
+    body = if simple_loop?(entries), do: {:items, entries}, else: entries
+    %{tag | body: body, else_body: body(tag.else_body)}
+  end
+
+  defp entry(tag), do: tag
+
+  # A fully prepared body with no reference to forloop can run without
+  # constructing a metadata map for each row. Unknown entries need the full
+  # iteration scope, including the loop variable and forloop metadata.
+  defp simple_loop?(list) when is_list(list), do: Enum.all?(list, &simple_loop?/1)
+  defp simple_loop?({:get, key, _}), do: key != "forloop"
+  defp simple_loop?({:index, key, index}), do: key != "forloop" and simple_loop?(index)
+
+  defp simple_loop?({:branch, test, yes, no}),
+    do: simple_loop?(test) and simple_loop?(yes) and simple_loop?(no)
+
+  defp simple_loop?({:compare, left, _, right, _}), do: simple_loop?(left) and simple_loop?(right)
+  defp simple_loop?({:call, _, _, input}), do: simple_loop?(input)
+  defp simple_loop?({:call, _, _, input, arg}), do: simple_loop?(input) and simple_loop?(arg)
+
+  defp simple_loop?({:call, _, _, input, a, b}),
+    do: simple_loop?(input) and simple_loop?(a) and simple_loop?(b)
+
+  defp simple_loop?({op, expr}) when op in [:out, :echo, :truthy], do: simple_loop?(expr)
+  defp simple_loop?({{:set, _}, expr}), do: simple_loop?(expr)
+  defp simple_loop?(%Literal.Blank{}), do: true
+  defp simple_loop?(%Literal.Empty{}), do: true
+  defp simple_loop?(term), do: is_binary(term) or is_number(term) or is_atom(term)
+
+  defp condition(%Solid.UnaryCondition{argument: arg, child_condition: nil, argument_filters: []}) do
+    case argument(arg) do
+      :unsupported -> :unsupported
+      value -> {:truthy, value}
+    end
+  end
+
+  defp condition(
+         %Solid.BinaryCondition{
+           child_condition: nil,
+           left_argument_filters: [],
+           right_argument_filters: []
+         } = condition
+       ) do
+    with left when left != :unsupported <- argument(condition.left_argument),
+         right when right != :unsupported <- argument(condition.right_argument) do
+      {:compare, left, condition.operator, right, condition.loc}
+    end
+  end
+
+  defp condition(_), do: :unsupported
+
+  defp expression(instruction, object, fallback) do
+    case filters(object.filters, argument(object.argument)) do
+      :unsupported -> fallback
+      value -> {instruction, value}
+    end
+  end
+
+  defp argument(%Literal{value: value}), do: value
+
+  # Map.first and Map.size are virtual properties even when the map has no
+  # matching key. Let the matcher resolve them using the full iteration scope.
+  defp argument(%Variable{identifier: name, accesses: accesses})
+       when is_binary(name) and name not in ["size", "first"] do
+    case accesses do
+      [%AccessVariable{variable: index}] ->
+        case argument(index) do
+          :unsupported -> :unsupported
+          index -> {:index, name, index}
+        end
+
+      _ ->
+        case literal_path(accesses) do
+          :unsupported -> :unsupported
+          keys -> {:get, name, keys}
+        end
+    end
+  end
+
+  defp argument(_), do: :unsupported
+
+  defp literal_path([]), do: []
+
+  defp literal_path([%AccessLiteral{value: value} | tail]) do
+    with keys when is_list(keys) <- literal_path(tail), do: [value | keys]
+  end
+
+  defp literal_path(_), do: :unsupported
+
+  defp filters(_, :unsupported), do: :unsupported
+  defp filters([], input), do: input
+
+  defp filters(
+         [%{function: name, loc: loc, positional_arguments: args, named_arguments: named} | rest],
+         input
+       )
+       when map_size(named) == 0 do
+    with {:ok, fun} <- Map.fetch(@filters, {name, length(args) + 1}),
+         arguments = Enum.map(args, &argument/1),
+         false <- :unsupported in arguments do
+      case arguments do
+        [] -> filters(rest, {:call, fun, loc, input})
+        [arg] -> filters(rest, {:call, fun, loc, input, arg})
+        [a, b] -> filters(rest, {:call, fun, loc, input, a, b})
+        _ -> :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp filters(_, _), do: :unsupported
+end

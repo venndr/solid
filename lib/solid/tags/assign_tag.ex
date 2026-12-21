@@ -30,7 +30,13 @@ defmodule Solid.Tags.AssignTag do
       {:ok, new_value, context} =
         Solid.Argument.get(tag.object.argument, context, tag.object.filters, options)
 
-      context = %{context | vars: Map.put(context.vars, to_string(tag.argument), new_value)}
+      name =
+        case tag.argument do
+          %Solid.Variable{original_name: name} -> name
+          argument -> to_string(argument)
+        end
+
+      context = %{context | vars: Map.put(context.vars, name, new_value)}
 
       {[], context}
     end

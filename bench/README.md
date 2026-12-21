@@ -10,6 +10,30 @@ template. See the comment at the top of `bench/run.exs` for the environment
 variables that narrow the run (`ONLY`) or adjust timings (`WARMUP`, `TIME`,
 `MEMORY`).
 
+## Comparing render speed across revisions
+
+Build the baseline and the working tree with the same Elixir and Erlang/OTP
+versions. Run these commands from the repository root, replacing `main` with
+the desired baseline revision if needed.
+
+```sh
+baseline=$(mktemp -d)
+git archive main | tar -xf - -C "$baseline"
+(cd "$baseline" && mix deps.get && mix compile)
+mix deps.get
+BASELINE="$baseline/_build/dev" mix run bench/run.exs
+```
+
+The comparison loads each build in a separate local BEAM with one scheduler.
+It checks that both return identical iolists and errors, warms up each build,
+then alternates which one runs first over 21 paired rounds. Only repeated
+calls to `Solid.render!/3` on an already parsed template are timed.
+
+The two times are median microseconds per render for each build. The speedup
+is the median of the 21 ratios, so it can differ from the ratio of the two
+displayed times. Use `ONLY` to select fixtures. Leave `BASELINE` unset for
+the regular Benchee measurements of parsing, rendering and memory use.
+
 ## Fixtures
 
 `bench/fixtures/` is vendored verbatim from golden-liquid's

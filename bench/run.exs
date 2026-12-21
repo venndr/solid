@@ -11,28 +11,9 @@
 #   WARMUP=1        warmup seconds per job (default: 1)
 #   TIME=3          measurement seconds per job (default: 3)
 #   MEMORY=1        memory measurement seconds per job, 0 to skip (default: 1)
+#   BASELINE=path   compare renders against a second dev build (see README)
 
-defmodule Bench.FileSystem do
-  @moduledoc """
-  Reads partials verbatim from `<root>/<name>`.
-
-  The fixtures reference partials by their full file name (e.g.
-  `{% render "snippet.liquid" %}`), which `Solid.LocalFileSystem` rejects
-  because of the dot in the name.
-  """
-  @behaviour Solid.FileSystem
-
-  @impl true
-  def read_template_file(name, root) do
-    case File.read(Path.join(root, name)) do
-      {:ok, contents} ->
-        {:ok, contents}
-
-      {:error, reason} ->
-        {:error, %Solid.FileSystem.Error{reason: "#{name}: #{:file.format_error(reason)}"}}
-    end
-  end
-end
+Code.require_file("support.exs", __DIR__)
 
 root = Path.join(__DIR__, "fixtures")
 
@@ -77,26 +58,30 @@ end)
 
 if runnable == [], do: Mix.raise("no runnable fixtures in #{root}")
 
-opts_for = fn suite ->
-  [
-    title: suite,
-    warmup: seconds.("WARMUP", "1"),
-    time: seconds.("TIME", "3"),
-    memory_time: seconds.("MEMORY", "1"),
-    print: [fast_warning: false]
-  ]
+if baseline = System.get_env("BASELINE") do
+  Bench.Compare.run(runnable, baseline, Mix.Project.build_path())
+else
+  opts_for = fn suite ->
+    [
+      title: suite,
+      warmup: seconds.("WARMUP", "1"),
+      time: seconds.("TIME", "3"),
+      memory_time: seconds.("MEMORY", "1"),
+      print: [fast_warning: false]
+    ]
+  end
+
+  parse_jobs =
+    Map.new(runnable, fn {name, source, _data, opts} ->
+      {name, fn -> Solid.parse!(source, opts) end}
+    end)
+
+  render_jobs =
+    Map.new(runnable, fn {name, source, data, opts} ->
+      template = Solid.parse!(source, opts)
+      {name, fn -> Solid.render!(template, data, opts) end}
+    end)
+
+  Benchee.run(parse_jobs, opts_for.("parse"))
+  Benchee.run(render_jobs, opts_for.("render"))
 end
-
-parse_jobs =
-  Map.new(runnable, fn {name, source, _data, opts} ->
-    {name, fn -> Solid.parse!(source, opts) end}
-  end)
-
-render_jobs =
-  Map.new(runnable, fn {name, source, data, opts} ->
-    template = Solid.parse!(source, opts)
-    {name, fn -> Solid.render!(template, data, opts) end}
-  end)
-
-Benchee.run(parse_jobs, opts_for.("parse"))
-Benchee.run(render_jobs, opts_for.("render"))

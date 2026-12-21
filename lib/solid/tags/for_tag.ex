@@ -113,80 +113,58 @@ defmodule Solid.Tags.ForTag do
 
     defp do_for([], tag, _for_name, context, _options), do: {tag.else_body, context}
 
-    defp do_for(
-           enumerable,
-           %Solid.Tags.ForTag{variable: variable} = tag,
-           for_name,
-           context,
-           options
-         ) do
-      length = Enum.count(enumerable)
-      enumerable_key = variable.identifier
-      parent_forloop = context.iteration_vars["forloop"]
+    defp do_for(enumerable, tag, for_name, context, options) do
+      key = tag.variable.identifier
+      parent = Map.get(context.iteration_vars, "forloop")
 
-      try do
-        {result, context} =
-          enumerable
-          |> Enum.with_index(0)
-          |> Enum.reduce({[], context}, fn {v, index}, {acc_result, acc_context} ->
-            acc_context =
-              acc_context
-              |> set_enumerable_value(enumerable_key, v)
-              |> maybe_put_forloop_map(for_name, enumerable_key, index, length, parent_forloop)
+      {rows, context} =
+        case tag.body do
+          {:items, body} ->
+            Solid.Renderer.render_items(enumerable, key, body, context, options)
 
-            try do
-              {result, acc_context} = Solid.render(tag.body, acc_context, options)
-              {[result | acc_result], acc_context}
-            catch
-              {:break_exp, result, context} ->
-                throw({:result, [result | acc_result], context})
+          body ->
+            loop = {key, length(enumerable), parent, for_name}
+            {rows, context} = render_rows(enumerable, 0, loop, body, context, options, [])
+            {:lists.reverse(rows), context}
+        end
 
-              {:continue_exp, result, context} ->
-                {[result | acc_result], context}
-            end
-          end)
+      iteration_vars = Map.delete(context.iteration_vars, key)
 
-        context = cleanup_context(context, enumerable_key, parent_forloop)
+      iteration_vars =
+        if key != "forloop" and parent != nil do
+          Map.put(iteration_vars, "forloop", parent)
+        else
+          Map.delete(iteration_vars, "forloop")
+        end
 
-        {Enum.reverse(result), context}
-      catch
-        {:result, result, context} ->
-          context = cleanup_context(context, enumerable_key, parent_forloop)
+      {rows, %{context | iteration_vars: iteration_vars}}
+    end
 
-          {Enum.reverse(result), context}
+    defp render_rows([], _index, _loop, _body, context, _options, acc), do: {acc, context}
+
+    defp render_rows([value | rest], index, loop, body, context, options, acc) do
+      {key, length, parent, for_name} = loop
+      vars = Map.put(context.iteration_vars, key, value)
+
+      vars =
+        if key == "forloop" do
+          vars
+        else
+          Map.put(vars, "forloop", build_forloop_map(index, length, parent, for_name))
+        end
+
+      result =
+        try do
+          Solid.render(body, %{context | iteration_vars: vars}, options)
+        catch
+          {:break_exp, row, context} -> {:break, row, context}
+          {:continue_exp, row, context} -> {row, context}
+        end
+
+      case result do
+        {:break, row, context} -> {[row | acc], context}
+        {row, context} -> render_rows(rest, index + 1, loop, body, context, options, [row | acc])
       end
-    end
-
-    defp cleanup_context(context, enumerable_key, parent_forloop) do
-      context = %{
-        context
-        | iteration_vars: Map.delete(context.iteration_vars, enumerable_key)
-      }
-
-      if enumerable_key != "forloop" and parent_forloop != nil do
-        %{
-          context
-          | iteration_vars: Map.put(context.iteration_vars, "forloop", parent_forloop)
-        }
-      else
-        %{context | iteration_vars: Map.delete(context.iteration_vars, "forloop")}
-      end
-    end
-
-    defp set_enumerable_value(acc_context, key, value) do
-      iteration_vars = Map.put(acc_context.iteration_vars, key, value)
-      %{acc_context | iteration_vars: iteration_vars}
-    end
-
-    defp maybe_put_forloop_map(acc_context, for_name, key, index, length, parent_forloop)
-         when key != "forloop" do
-      map = build_forloop_map(index, length, parent_forloop, for_name)
-      iteration_vars = Map.put(acc_context.iteration_vars, "forloop", map)
-      %{acc_context | iteration_vars: iteration_vars}
-    end
-
-    defp maybe_put_forloop_map(acc_context, _for_name, _key, _index, _length, _parent_forloop) do
-      acc_context
     end
 
     defp build_forloop_map(index, length, parentloop, forloop_name) do
@@ -221,6 +199,12 @@ defmodule Solid.Tags.ForTag do
         other ->
           {:ok, [other], context}
       end
+    end
+
+    defp apply_parameters(enumerable, %{parameters: params} = tag, for_name, context, _options)
+         when is_list(enumerable) and map_size(params) == 0 do
+      registers = Map.put(context.registers, for_name, length(enumerable) + 1)
+      {:ok, apply_reversed(enumerable, tag), %{context | registers: registers}}
     end
 
     defp apply_parameters(enumerable, tag, for_name, context, options) do
