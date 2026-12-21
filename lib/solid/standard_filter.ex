@@ -241,10 +241,13 @@ defmodule Solid.StandardFilter do
   def date(date, format) when format in [nil, ""] or is_struct(format, Empty), do: date
 
   def date(date, format) when is_map(date) and is_binary(format) do
-    if date_width_too_large?(format), do: raise(%Solid.ArgumentError{message: "internal"})
+    plain = calendar_format?(format)
+
+    if not plain and date_width_too_large?(format),
+      do: raise(%Solid.ArgumentError{message: "internal"})
 
     try do
-      Calendar.strftime(date, expand_directives(format, date))
+      Calendar.strftime(date, if(plain, do: format, else: expand_directives(format, date)))
     rescue
       _ -> ""
     end
@@ -281,6 +284,16 @@ defmodule Solid.StandardFilter do
   end
 
   def date(date, _), do: date
+
+  # Ordinary strftime directives have neither a width nor a Liquid
+  # extension. Skip both regular expressions for those formats. Route
+  # every flag, digit and unknown directive through the full checks.
+  defp calendar_format?(<<"%", c, rest::binary>>) when c in ~c"%aAbBcdDeFhHIjmMpPrRsStuUwWxXyYzZ",
+    do: calendar_format?(rest)
+
+  defp calendar_format?(<<"%", _::binary>>), do: false
+  defp calendar_format?(<<_, rest::binary>>), do: calendar_format?(rest)
+  defp calendar_format?(<<>>), do: true
 
   # `Calendar.strftime/2` pads a directive such as `%10d` to whatever width it is given, one
   # character at a time, so a huge width takes seconds and gigabytes. A width has no leading

@@ -6,6 +6,15 @@ defmodule Solid.StandardFilterTest do
   @loc %Solid.Parser.Loc{line: 1, column: 1}
 
   describe "date format widths" do
+    test "distinguishes plain directives, escaped percent signs and padded extensions" do
+      date = ~N[2024-12-30 09:00:00.005]
+      assert StandardFilter.date(date, "%Y-%m-%d %%1001Y") == "2024-12-30 %1001Y"
+      assert StandardFilter.date(date, "%Y|%%k|%%%L|%G") == "2024|%k|%005|2025"
+
+      assert {:error, %Solid.ArgumentError{message: "internal"}} =
+               StandardFilter.apply("date", [date, "%Y%%%1001Y"], @loc, [])
+    end
+
     test "pads to a width of up to 1000" do
       assert StandardFilter.date(0, "%010d|%_5d|%-10A") == "0000000001|    1|Thursday"
       assert StandardFilter.date(0, "%1000Y") == String.duplicate("0", 996) <> "1970"
