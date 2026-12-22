@@ -92,6 +92,40 @@ defmodule Solid.MGLegacyRenderTest do
     end
   end
 
+  test "MG keeps the raw body through the start of the closing tag" do
+    for {source, expected, upstream} <- [
+          {"A{%- raw -%} {{ x }} {%- endraw -%} B", "A{{ x }} B", "A{{ x }}B"},
+          {"A {% raw -%} R\t{%- endraw -%}\n B", "A R\tB", "A RB"},
+          {"A {% raw %}  {%- endraw %} B", "A    B", "A  B"},
+          {"A {% raw -%} R\t{% endraw -%}\n B", "A R\tB", "A R\tB"}
+        ] do
+      assert render(source) == expected
+      assert liquid(source) == upstream
+      assert render(source, %{}, mg_syntax: false) == upstream
+    end
+  end
+
+  test "MG whitespace control stops at vertical tabs and form feeds" do
+    for w <- ["\v", "\f"] do
+      for {source, mg, upstream} <- [
+            {"A \t#{w} {{- a -}} #{w} \t B", "A \t#{w}A#{w} \t B", "AAB"},
+            {"{{ a -}}\n#{w} \t {{- a }}", "A#{w}A", "AA"},
+            {"{{ a -}}#{w}", "A#{w}", "A"},
+            {"#{w}{%- assign z = 1 -%}#{w}", w <> w, ""},
+            {"{% if a -%}#{w}{%- endif %}", w, ""},
+            {"{% if false -%}#{w}{%- else -%}#{w}x{%- endif %}", w <> "x", "x"},
+            {"{% capture x -%}#{w}{%- endcapture %}[{{ x }}]", "[#{w}]", "[]"},
+            {"{% raw -%}#{w} abc #{w}{%- endraw -%} #{w} B", "#{w} abc #{w}#{w} B", "abcB"},
+            {"{% comment -%}#{w}c{%- endcomment %} #{w}", " #{w}", " #{w}"},
+            {"{{ a }}#{w} {{ a }}", "A#{w} A", "A#{w} A"}
+          ] do
+        assert render(source) == mg
+        assert liquid(source) == upstream
+        assert render(source, @data, mg_syntax: false) == upstream
+      end
+    end
+  end
+
   test "the first completed row remains in the loop scope and is visible to includes" do
     body = "{% for x in list %}{{ x }}{% endfor %}"
     after_loop = "{% if forloop %}{{ forloop.index }}:{{ forloop.length }}{% endif %}"

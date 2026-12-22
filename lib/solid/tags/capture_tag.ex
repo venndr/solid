@@ -32,7 +32,7 @@ defmodule Solid.Tags.CaptureTag do
           [] ->
             {"", context}
 
-          [%Solid.Text{text: text}] ->
+          [%Solid.Text{text: text, mg_only: false}] ->
             {text, context}
 
           body ->

@@ -35,7 +35,7 @@ defmodule Solid.Lexer do
   @whitespace_bytes ~c" \f\r\t\v"
   @whitespace_nl_bytes ~c" \f\r\t\v\n"
 
-  @compile {:inline, drop_trim_marker: 2, build_loc: 2, object_end: 3, tag_end: 3}
+  @compile {:inline, drop_trim_marker: 2, build_loc: 2, object_end: 5, tag_end: 5}
 
   # Assignment targets and loop sources allow numeric prefixes in MG.
   # Keep the original bytes until their role is known.
@@ -45,25 +45,23 @@ defmodule Solid.Lexer do
   @spec tokenize_object(ParserContext.t()) ::
           {:ok, tokens, ParserContext.t()}
           | {:error, reason :: binary, rest :: binary, loc}
-  def tokenize_object(%ParserContext{rest: text, line: line, column: column} = context) do
+  def tokenize_object(%ParserContext{rest: "{{" <> text, line: line, column: column} = context) do
+    {text, column} = drop_trim_marker(text, column + 2)
+
     with {:ok, tokens, text, line, column} <-
-           tokenize_object(text, line, column, syntax(context, :object)) do
-      {:ok, tokens, %{context | rest: text, line: line, column: column}}
+           tokenize(text, line, column, [], syntax(context, :object)) do
+      object_end(text, line, column, tokens, context)
     end
   end
 
   @doc false
   @spec tokenize_object(binary, line, column) ::
           {:ok, tokens, binary, line, column} | {:error, binary, binary, loc}
-  def tokenize_object(text, line, column), do: tokenize_object(text, line, column, :liquid)
+  def tokenize_object(text, line, column) do
+    context = %ParserContext{rest: text, line: line, column: column, mode: :normal}
 
-  defp tokenize_object("{{" <> text, line, column, syntax) do
-    # The actual whitespace control is handled elsewhere
-    {text, column} = drop_trim_marker(text, column + 2)
-
-    with {:ok, acc, text, line, column} <- tokenize(text, line, column, [], syntax),
-         {:ok, text, line, column} <- object_end(text, line, column) do
-      {:ok, acc, text, line, column}
+    with {:ok, tokens, context} <- tokenize_object(context) do
+      {:ok, tokens, context.rest, context.line, context.column}
     end
   end
 
@@ -144,9 +142,8 @@ defmodule Solid.Lexer do
       end
     else
       with {:ok, tokens, text, line, column} <-
-             tokenize(context.rest, context.line, context.column, [], syntax(context, tag)),
-           {:ok, text, line, column} <- tag_end(text, line, column) do
-        {:ok, tokens, %{context | rest: text, line: line, column: column}}
+             tokenize(context.rest, context.line, context.column, [], syntax(context, tag)) do
+        tag_end(text, line, column, tokens, context)
       end
     end
   end
@@ -669,33 +666,58 @@ defmodule Solid.Lexer do
     end
   end
 
-  defp tag_end(text, line, column) do
+  defp tag_end(text, line, column, tokens, context) do
     case text do
       <<"-%}", rest::binary>> ->
-        {rest, line, column} = drop_all_whitespace(rest, line, column + 3)
-        {:ok, rest, line, column}
+        {:ok, tokens, trim_output(rest, line, column + 3, context)}
 
       <<"%}", rest::binary>> ->
-        {:ok, rest, line, column + 2}
+        {:ok, tokens, %{context | rest: rest, line: line, column: column + 2}}
 
       _ ->
         {:error, "Tag not properly terminated", text, %{line: line, column: column}}
     end
   end
 
-  defp object_end(text, line, column) do
+  defp object_end(text, line, column, tokens, context) do
     case text do
       <<"-}}", rest::binary>> ->
-        {rest, line, column} = drop_all_whitespace(rest, line, column + 3)
-        {:ok, rest, line, column}
+        {:ok, tokens, trim_output(rest, line, column + 3, context)}
 
       <<"}}", rest::binary>> ->
-        {:ok, rest, line, column + 2}
+        {:ok, tokens, %{context | rest: rest, line: line, column: column + 2}}
 
       _ ->
         {:error, "Object not properly terminated", text, %{line: line, column: column}}
     end
   end
+
+  # Both grammars trim these four bytes. At a vertical tab or form feed,
+  # leave the additional Liquid-only trim for the next text or raw node.
+  defp trim_output(<<"\n", rest::binary>>, line, _, context),
+    do: trim_output(rest, line + 1, 1, context)
+
+  defp trim_output(<<c, rest::binary>>, line, column, context) when c in ~c" \r\t",
+    do: trim_output(rest, line, column + 1, context)
+
+  defp trim_output(<<c, _::binary>> = text, line, column, context) when c in [?\v, ?\f] do
+    {rest, end_line, end_column} = drop_all_whitespace(text, line, column)
+
+    if context.opts[:mg_syntax] do
+      %{
+        context
+        | rest: text,
+          line: line,
+          column: column,
+          liquid_trim: byte_size(text) - byte_size(rest)
+      }
+    else
+      %{context | rest: rest, line: end_line, column: end_column}
+    end
+  end
+
+  defp trim_output(rest, line, column, context),
+    do: %{context | rest: rest, line: line, column: column}
 
   defp build_loc(line, column), do: %{line: line, column: column}
 

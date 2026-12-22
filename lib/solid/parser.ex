@@ -173,20 +173,8 @@ defmodule Solid.Parser do
         tag(context)
 
       _ ->
-        case text(context, top_level) do
-          {:text, "", context} ->
-            # discard empty text
-            {:ok, [], context}
-
-          {:text, text, final_context} ->
-            {:ok,
-             [
-               %Text{
-                 loc: %Loc{line: context.line, column: context.column},
-                 text: text
-               }
-             ], final_context}
-        end
+        {text, next} = text(context, top_level)
+        {:ok, text_entries(text, context), next}
     end
   end
 
@@ -285,6 +273,41 @@ defmodule Solid.Parser do
   defp ends_on_line?(%ParserContext{line: new_line, column: 1}, line), do: new_line == line + 1
   defp ends_on_line?(_context, _line), do: false
 
+  # Entries are accumulated in reverse order. A trim can leave extra
+  # whitespace in MG, which is already supported for blank blocks.
+  defp text_entries({text, extra}, context) do
+    entries = text_entries(text, context)
+
+    if context.opts[:mg_syntax] do
+      loc = %Loc{line: context.line, column: context.column}
+      [%Text{loc: loc, text: extra, mg_only: true} | entries]
+    else
+      entries
+    end
+  end
+
+  defp text_entries("", _), do: []
+
+  defp text_entries(text, context) do
+    [%Text{loc: %Loc{line: context.line, column: context.column}, text: text}]
+  end
+
+  defp text(%ParserContext{liquid_trim: size} = context, _) when size > 0 do
+    next = skip(context, size)
+    # This span consists entirely of whitespace and starts with a byte
+    # that MG keeps. An adjacent left trim can still trim its other end.
+    len =
+      case next.rest do
+        <<delim::binary-size(2), "-", _::binary>> when delim in ["{{", "{%"] ->
+          mg_length(context.rest, size)
+
+        _ ->
+          size
+      end
+
+    {{"", binary_part(context.rest, 0, len)}, next}
+  end
+
   # Consume plain text up to the next `{{`/`{%` delimiter (or end of input).
   #
   # Rather than walking one byte at a time, we locate the next delimiter with a
@@ -295,7 +318,7 @@ defmodule Solid.Parser do
     {text, rest, line, column} =
       split_text(context.rest, context.line, context.column, patterns(context), top_level)
 
-    {:text, text, %{context | rest: rest, line: line, column: column}}
+    {text, %{context | rest: rest, line: line, column: column}}
   end
 
   defp split_text(rest, line, column, {delimiter_pattern, newline_pattern}, top_level) do
@@ -333,7 +356,7 @@ defmodule Solid.Parser do
     chunk = binary_part(rest, 0, size)
     new_rest = binary_part(rest, size, byte_size(rest) - size)
     {line, column} = advance_text(context.line, context.column, chunk, size, newline_pattern)
-    %{context | rest: new_rest, line: line, column: column}
+    %{context | rest: new_rest, line: line, column: column, liquid_trim: 0}
   end
 
   # Advance line/column past a fully-consumed `chunk` of `size` bytes. Every byte
@@ -367,19 +390,24 @@ defmodule Solid.Parser do
   defp patterns(%ParserContext{patterns: nil}), do: :persistent_term.get({__MODULE__, :patterns})
   defp patterns(%ParserContext{patterns: patterns}), do: patterns
 
-  @text_whitespace ~c" \f\r\t\v\n"
+  defp rstrip_whitespace(bin) do
+    len = mg_length(bin, byte_size(bin))
 
-  defp rstrip_whitespace(bin), do: binary_part(bin, 0, byte_size(bin) - trailing_whitespace(bin))
-
-  defp trailing_whitespace(bin), do: trailing_whitespace(bin, byte_size(bin), 0)
-
-  defp trailing_whitespace(_bin, 0, count), do: count
-
-  defp trailing_whitespace(bin, index, count) do
-    if :binary.at(bin, index - 1) in @text_whitespace do
-      trailing_whitespace(bin, index - 1, count + 1)
+    if len > 0 and :binary.at(bin, len - 1) in [?\v, ?\f] do
+      keep = liquid_length(bin, len - 1)
+      {binary_part(bin, 0, keep), binary_part(bin, keep, len - keep)}
     else
-      count
+      binary_part(bin, 0, len)
+    end
+  end
+
+  for {name, bytes} <- [mg_length: ~c" \r\t\n", liquid_length: ~c" \f\r\t\v\n"] do
+    defp unquote(name)(_, 0), do: 0
+
+    defp unquote(name)(bin, len) do
+      if :binary.at(bin, len - 1) in unquote(bytes),
+        do: unquote(name)(bin, len - 1),
+        else: len
     end
   end
 

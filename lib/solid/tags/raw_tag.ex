@@ -1,7 +1,7 @@
 defmodule Solid.Tags.RawTag do
   alias Solid.ParserContext
   @enforce_keys [:loc, :text]
-  defstruct [:loc, :text]
+  defstruct [:loc, :text, :mg_text]
 
   @behaviour Solid.Tag
 
@@ -9,8 +9,8 @@ defmodule Solid.Tags.RawTag do
   def parse("raw", loc, context) do
     with {:ok, tokens, context} <- Solid.Lexer.tokenize_tag_end(context),
          {:tokens, [{:end, _}]} <- {:tokens, tokens},
-         {:ok, raw_body, context} <- parse_raw_body(context) do
-      {:ok, %__MODULE__{loc: loc, text: raw_body}, context}
+         {:ok, raw_body, mg_text, context} <- parse_raw_body(context) do
+      {:ok, %__MODULE__{loc: loc, text: raw_body, mg_text: mg_text}, context}
     else
       {:tokens, tokens} -> {:error, "Unexpected token", Solid.Parser.meta_head(tokens)}
       {:error, reason, _rest, loc} -> {:error, reason, loc}
@@ -38,10 +38,19 @@ defmodule Solid.Tags.RawTag do
 
       <<"{%", rest::binary>> ->
         case end_tag(text, line, column, context) do
-          # check for whitespace control: {%-
           {:ok, end_context} ->
-            body_len = if match?(<<"-", _::binary>>, rest), do: keep, else: len
-            {:ok, binary_part(context.rest, 0, body_len), end_context}
+            # MG consumed everything up to the opening brace of endraw.
+            # Liquid also trims the body before a left-trimmed closing tag.
+            finish = if match?(<<"-", _::binary>>, rest), do: keep, else: len
+            start = min(context.liquid_trim, finish)
+            body = binary_part(context.rest, start, finish - start)
+
+            mg_text =
+              if (finish < len or start > 0) and context.opts[:mg_syntax] do
+                binary_part(context.rest, 0, len)
+              end
+
+            {:ok, body, mg_text, end_context}
 
           :not_found ->
             parse_raw_body(rest, len + 2, len + 2, line, column + 2, context)
@@ -59,7 +68,7 @@ defmodule Solid.Tags.RawTag do
     case text do
       <<"\n", rest::binary>> ->
         case end_tag(text, line, column, context) do
-          {:ok, end_context} -> {:ok, binary_part(context.rest, 0, len), end_context}
+          {:ok, end_context} -> {:ok, binary_part(context.rest, 0, len), nil, end_context}
           :not_found -> parse_liquid_raw_body(rest, len + 1, line + 1, 1, context)
         end
 
@@ -72,7 +81,7 @@ defmodule Solid.Tags.RawTag do
   end
 
   defp end_tag(text, line, column, context) do
-    context = %{context | rest: text, line: line, column: column}
+    context = %{context | rest: text, line: line, column: column, liquid_trim: 0}
 
     case Solid.Parser.maybe_tokenize_tag("endraw", context) do
       {:tag, _tag_name, _tokens, context} -> {:ok, context}
@@ -80,9 +89,13 @@ defmodule Solid.Tags.RawTag do
     end
   end
 
+  @doc false
+  def value(%{mg_text: text}, :mg) when is_binary(text), do: text
+  def value(tag, _), do: tag.text
+
   defimpl Solid.Renderable do
     def render(tag, context, _options) do
-      {tag.text, context}
+      {Solid.Tags.RawTag.value(tag, context.render_mode), context}
     end
   end
 

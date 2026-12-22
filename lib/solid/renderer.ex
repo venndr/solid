@@ -170,7 +170,8 @@ defmodule Solid.Renderer do
     run(rest, vars, context, binding, opts, [text(text, context.render_mode) | acc])
   end
 
-  defp run([%Solid.Tags.RawTag{text: value} | rest], vars, context, binding, opts, acc) do
+  defp run([%Solid.Tags.RawTag{} = tag | rest], vars, context, binding, opts, acc) do
+    value = Solid.Tags.RawTag.value(tag, context.render_mode)
     output = raw(value, context.render_mode)
     run(rest, vars, context, binding, opts, [[output] | acc])
   end

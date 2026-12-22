@@ -397,8 +397,11 @@ defmodule Solid.RenderPlan do
   defp entry(%AssignTag{argument: %Variable{original_name: name}, object: object} = tag),
     do: expression({:set, name}, object, tag)
 
-  defp entry(%CaptureTag{argument: %Variable{original_name: name}, body: [%Text{text: text}]}),
-    do: {{:set, name}, text}
+  defp entry(%CaptureTag{
+         argument: %Variable{original_name: name},
+         body: [%Text{text: text, mg_only: false}]
+       }),
+       do: {{:set, name}, text}
 
   defp entry(%CaptureTag{} = tag), do: %{tag | body: body(tag.body)}
 
