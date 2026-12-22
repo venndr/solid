@@ -98,8 +98,10 @@ defmodule Solid.ConditionExpression do
   # Before the operator is separated, contains1.5 looks like a field
   # access, whereas containsb.0 really is a field access on b.
   defp operand(name, loc, [{:dot, _}, {:identifier, _, fraction} | rest] = tokens) do
-    case Float.parse(name <> "." <> fraction) do
-      {value, ""} -> [{:float, loc, value} | rest]
+    number = name <> "." <> fraction
+
+    case Float.parse(number) do
+      {value, ""} -> [{:float, loc, Lexer.mg_float(number, value)} | rest]
       _ -> [{:identifier, loc, name} | tokens]
     end
   end

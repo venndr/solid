@@ -604,12 +604,12 @@ defmodule Solid.RenderPlan do
     end
   end
 
-  # MG can resolve blank as a variable. Leave it and non-comparison uses
-  # of empty on the tree so a plan can be shared by both render modes.
-  defp operand(%Literal{value: %Literal.Blank{}}), do: :unsupported
-  defp operand(%Literal{value: value}), do: value
+  # Keep mode-dependent literals on the tree. Empty is safe to inline
+  # only when used as a comparison operand.
+  defp operand(%Literal{value: %Literal.Empty{} = value}), do: value
   defp operand(arg), do: argument(arg)
 
+  defp argument(%Literal{value: %Literal.Float{}}), do: :unsupported
   defp argument(%Literal{value: %Literal.Empty{}}), do: :unsupported
   defp argument(%Literal{value: %Literal.Blank{}}), do: :unsupported
   defp argument(%Literal{value: value}), do: value

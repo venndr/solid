@@ -124,7 +124,8 @@ defmodule Solid.Tags.CaseTag do
     # MG stored each single string or number in a map. Keep the last exact
     # match without building the map again. Newer forms need the full evaluator.
     defp literal_body([{[%Solid.Literal{value: key}], body} | rest], value, selected)
-         when is_binary(key) or is_number(key) do
+         when is_binary(key) or is_number(key) or is_struct(key, Solid.Literal.Float) do
+      key = if is_struct(key, Solid.Literal.Float), do: key.mg, else: key
       literal_body(rest, value, if(key === value, do: body, else: selected))
     end
 

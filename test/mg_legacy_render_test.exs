@@ -45,6 +45,35 @@ defmodule Solid.MGLegacyRenderTest do
     IO.iodata_to_binary(body)
   end
 
+  test "MG read the two sides of a decimal as integers, including signed zero" do
+    source = "{{ 0.05 }}:{{ 10.001 }}:{% assign q = -0.5 %}{{ q }}:{{ -00.00 }}:{{ n }}"
+    data = %{"n" => -0.05}
+    assert render(source, data) == "0.5:10.1:0.5:0.0:-0.05"
+    assert liquid(source, data) == "0.05:10.001:-0.5:-0.0:-0.05"
+    assert render("{{ 0.05 }}", %{}, mg_syntax: false) == "0.05"
+  end
+
+  test "MG accepts signed exponents only after a fractional part" do
+    assert render("{{ 1.1e2 }}:{{ 1.1E-2 }}:{{ 01.050e-02 }}:{{ 0.00E+2 }}") ==
+             "110.0:0.011:0.015:0.0"
+
+    for source <- ["{{ 1e2 }}", "{{ 1.1e }}", "{{ 1.1e+ }}", "{{ 1.1e-2x }}"] do
+      assert {:error, _} = Solid.parse(source)
+    end
+
+    assert {:error, _} = Solid.parse("{{ 1.1e2 }}", mg_syntax: false)
+  end
+
+  test "literals in filter arguments, comparisons and case keys respect the render mode" do
+    source =
+      "{{ 0.05 | plus: 0.05 }}:" <>
+        "{% if 0.05 == 0.5 %}yes{% else %}no{% endif %}:" <>
+        "{% case 0.5 %}{% when 0.5 %}a{% when 0.05 %}b{% endcase %}"
+
+    assert render(source) == "1.0:yes:b"
+    assert liquid(source) == "0.1:no:a"
+  end
+
   test "a space is output even when it is the entire branch" do
     source = "{% for x in list %}{{ x }}{% unless forloop.last %} {% endunless %}{% endfor %}"
     assert render(source) == "3 1 2"

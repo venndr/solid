@@ -10,10 +10,22 @@ defmodule Solid.Literal do
     defstruct []
   end
 
+  # A parsed template can be rendered in either mode. Only store both
+  # values when the original MG decimal grammar changes the spelling.
+  defmodule Float do
+    @moduledoc false
+    @enforce_keys [:mg, :liquid]
+    defstruct [:mg, :liquid]
+
+    defimpl String.Chars do
+      def to_string(number), do: Kernel.to_string(number.mg)
+    end
+  end
+
   @enforce_keys [:loc, :value]
   defstruct [:loc, :value]
 
-  @type value :: boolean | nil | binary | integer | float | %Empty{} | %Blank{}
+  @type value :: boolean | nil | binary | integer | float | %Float{} | %Empty{} | %Blank{}
   @type t :: %__MODULE__{loc: Loc.t(), value: value}
 
   defimpl String.Chars do

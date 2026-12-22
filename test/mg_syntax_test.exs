@@ -78,6 +78,9 @@ defmodule Solid.MGSyntaxTest do
     assert render(source, data) == "M!AB"
     assert render("{% for i inax %}{{ i }}{% endfor %}", %{"ax" => [1, 2]}) == "12"
     assert render("{% for i in -2c %}{{ i }}{% endfor %}", %{"-2c" => [3]}) == "3"
+    path = "{% for i in 1.2.3 %}{{ i }}{% else %}e{% endfor %}"
+    assert render(path, %{}) == "e"
+    assert render(path, %{"1" => %{"2" => %{"3" => ["x"]}}}) == "x"
     assert {:error, _} = Solid.parse("{% assign 1 x = s %}")
   end
 

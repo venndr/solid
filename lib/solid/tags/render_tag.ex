@@ -45,7 +45,9 @@ defmodule Solid.Tags.RenderTag do
         [{:identifier, _, "as"}, {:identifier, _, key}, {:end, _}] ->
           {:ok, {type, {first, key}}}
 
-        [{:end, _}] when type == :with and is_number(first.value) ->
+        [{:end, _}]
+        when type == :with and
+               (is_number(first.value) or is_struct(first.value, Solid.Literal.Float)) ->
           {:ok, {:with_default, {first, template}}}
 
         [{:end, _}] ->

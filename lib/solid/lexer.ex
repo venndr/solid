@@ -21,7 +21,7 @@ defmodule Solid.Lexer do
   @type token ::
           {:string, loc, binary, ?' | ?"}
           | {:integer, loc, integer}
-          | {:float, loc, float}
+          | {:float, loc, float | Decimal.t() | %Solid.Literal.Float{}}
           | {special, loc}
           | {:comparison, loc, operator}
           | {:identifier, loc, binary}
@@ -514,20 +514,31 @@ defmodule Solid.Lexer do
   # `.digit` made it a float) and let the caller slice it out with binary_part/3.
   # `len` starts at the bytes the caller already matched (1 for a bare digit, 2
   # for a leading `-`).
-  defp number_end(<<digit, rest::binary>>, len) when digit in ?0..?9,
-    do: number_end(rest, len + 1)
+  defp number_end(text, len, syntax \\ :liquid)
 
-  # Only a digit after the dot makes it a float; otherwise the dot is left in the
-  # rest (e.g. the `..` of a range, or `5.foo`).
-  defp number_end(<<".", digit, rest::binary>>, len) when digit in ?0..?9,
-    do: number_end_float(rest, len + 2)
+  defp number_end(<<digit, rest::binary>>, len, syntax) when digit in ?0..?9,
+    do: number_end(rest, len + 1, syntax)
 
-  defp number_end(_text, len), do: {:integer, len}
+  # Only a digit after the dot makes it a float. Leave a range delimiter
+  # or a field access for the surrounding expression.
+  defp number_end(<<".", digit, rest::binary>>, len, syntax) when digit in ?0..?9,
+    do: number_end_float(rest, len + 2, syntax != :liquid)
 
-  defp number_end_float(<<digit, rest::binary>>, len) when digit in ?0..?9,
-    do: number_end_float(rest, len + 1)
+  defp number_end(_text, len, _), do: {:integer, len}
 
-  defp number_end_float(_text, len), do: {:float, len}
+  defp number_end_float(<<digit, rest::binary>>, len, exponent?) when digit in ?0..?9,
+    do: number_end_float(rest, len + 1, exponent?)
+
+  # MG accepted one optional exponent after the fractional part.
+  defp number_end_float(<<e, sign, d, rest::binary>>, len, true)
+       when e in [?e, ?E] and sign in [?+, ?-] and d in ?0..?9,
+       do: number_end_float(rest, len + 3, false)
+
+  defp number_end_float(<<e, d, rest::binary>>, len, true)
+       when e in [?e, ?E] and d in ?0..?9,
+       do: number_end_float(rest, len + 2, false)
+
+  defp number_end_float(_text, len, _), do: {:float, len}
 
   # MG fields consume an adjacent dash as part of the name. A filter
   # name or a quoted/bracketed value leaves it for whitespace control.
@@ -564,35 +575,54 @@ defmodule Solid.Lexer do
   defp field_end?(_, _, _), do: true
   defp integer?(s), do: match?({_, ""}, Integer.parse(s))
 
-  # Scan the name suffix before converting the number. That preserves
-  # leading zeroes in names such as 01a without accepting a space in 1 a.
+  # Assignment targets and MG loop sources are field paths. Keep the
+  # original digits of each key, including paths such as 01.2.3.
   defp tokenize_number(text, tail, prefix, line, column, acc, syntax) do
-    {type, size} = number_end(tail, prefix)
-    rest = binary_part(text, size, byte_size(text) - size)
+    {type, size} =
+      if name_position?(syntax, acc),
+        do: {:identifier, identifier_end(tail, prefix)},
+        else: number_end(tail, prefix, syntax)
 
-    len =
-      if type == :integer and name_position?(syntax, acc),
-        do: identifier_end(rest, size),
-        else: size
-
-    loc = build_loc(line, column)
-
-    if len == size and not (syntax == :assign and acc == [] and type == :integer) do
-      token = number_token(type, loc, binary_part(text, 0, size))
-      tokenize(rest, line, column + size, [token | acc], syntax)
-    else
-      token = {:identifier, loc, binary_part(text, 0, len)}
-      rest = binary_part(text, len, byte_size(text) - len)
-      tokenize(rest, line, column + len, [token | acc], syntax)
-    end
+    <<number::binary-size(size), rest::binary>> = text
+    token = number_token(type, build_loc(line, column), number, syntax)
+    tokenize(rest, line, column + size, [token | acc], syntax)
   end
 
   defp name_position?(:assign, []), do: true
   defp name_position?(:for, [{:identifier, _, "in"} | _]), do: true
   defp name_position?(_, _), do: false
 
-  defp number_token(:integer, loc, number), do: {:integer, loc, String.to_integer(number)}
-  defp number_token(:float, loc, number), do: {:float, loc, to_float(number)}
+  defp number_token(type, loc, text, syntax \\ :liquid)
+  defp number_token(:identifier, loc, name, _), do: {:identifier, loc, name}
+  defp number_token(:integer, loc, number, _), do: {:integer, loc, String.to_integer(number)}
+  defp number_token(:float, loc, number, :liquid), do: {:float, loc, to_float(number)}
+  defp number_token(:float, loc, number, _), do: {:float, loc, mg_float(number, to_float(number))}
+
+  # MG parsed each side of the dot as an integer before joining them.
+  # Strip zeroes as bytes so long fractions never need a bignum conversion.
+  @doc false
+  def mg_float(number, liquid) do
+    [whole, fraction] = :binary.split(number, ".")
+
+    integer =
+      case whole do
+        "-" <> digits -> if String.trim_leading(digits, "0") == "", do: "0", else: whole
+        _ -> whole
+      end
+
+    decimal =
+      case String.trim_leading(fraction, "0") do
+        "" -> "0"
+        <<e, _::binary>> = exponent when e in [?e, ?E] -> "0" <> exponent
+        digits -> digits
+      end
+
+    if integer == whole and decimal == fraction do
+      liquid
+    else
+      %Solid.Literal.Float{mg: to_float(integer <> "." <> decimal), liquid: liquid}
+    end
+  end
 
   defp to_float(number) do
     String.to_float(number)

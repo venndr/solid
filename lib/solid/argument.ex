@@ -389,6 +389,9 @@ defmodule Solid.Argument do
   defp do_get(%Literal{value: %struct{}}, context, _options) when struct in @blank_literals,
     do: {:ok, "", context}
 
+  defp do_get(%Literal{value: %Literal.Float{} = number}, context, _options),
+    do: {:ok, Map.fetch!(number, context.render_mode), context}
+
   defp do_get(%Literal{value: value}, context, _options), do: {:ok, value, context}
 
   defp do_get(%Variable{} = variable, context, options) do
