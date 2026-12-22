@@ -48,16 +48,48 @@ defmodule Solid.RenderPlan do
 
   defguardp ordinary_map(value) when is_map(value) and not is_struct(value)
 
+  # Both a page and a repeated partial can resolve their render options once.
+  def start(template, data, options, render_mode) do
+    options =
+      case Map.get(template, :parser) do
+        nil -> options
+        parser -> Keyword.put_new(options, :parser, parser)
+      end
+
+    {matcher, options} = render_options(options)
+
+    start(template, data, matcher, options, render_mode)
+  end
+
+  @compile {:inline, render_options: 1, default_filters: 1}
+  # Resolve the caller's options once, including for any nested partials.
+  defp render_options([]), do: {Solid.Matcher, default_filters([])}
+  defp render_options([{:file_system, _}] = opts), do: {Solid.Matcher, default_filters(opts)}
+
+  defp render_options(opts) do
+    matcher = Keyword.get(opts, :matcher_module, Solid.Matcher)
+    {matcher, if(Keyword.has_key?(opts, :custom_filters), do: opts, else: default_filters(opts))}
+  end
+
+  defp default_filters(opts) do
+    case Application.get_env(:solid, :custom_filters) do
+      nil -> opts
+      custom -> [{:custom_filters, custom} | opts]
+    end
+  end
+
   # Build a single context after choosing whether to use the plan.
   # Keep older templates that predate :tags or :plan on the original tree.
   def start(%{plan: plan, tags: tags} = template, data, Solid.Matcher, opts, mode)
       when is_list(plan) and ordinary_map(data) do
-    {entries, state} = select(template, opts)
+    map_matcher = Solid.Matcher.Builtins.map_matcher()
+    {entries, state} = select(template, opts, map_matcher)
 
     {entries,
      %Solid.Context{
        counter_vars: data,
        tags: tags,
+       map_matcher: map_matcher,
        matcher_options: opts,
        render_mode: mode,
        partials: state
@@ -66,10 +98,14 @@ defmodule Solid.RenderPlan do
 
   def start(template, data, matcher, opts, mode) do
     tags = Map.get(template, :tags, Solid.Tag.default_tags())
+    map_matcher = if matcher == Solid.Matcher, do: Solid.Matcher.Builtins.map_matcher()
 
     context =
       case data do
         %Solid.Context{} ->
+          # A caller may have serialized its context before :map_matcher existed.
+          data = Map.put(data, :map_matcher, map_matcher)
+
           %{
             data
             | matcher_module: matcher,
@@ -84,6 +120,7 @@ defmodule Solid.RenderPlan do
             counter_vars: data,
             render_mode: mode,
             matcher_module: matcher,
+            map_matcher: map_matcher,
             matcher_options: opts,
             tags: tags
           }
@@ -94,7 +131,7 @@ defmodule Solid.RenderPlan do
       when is_list(plan) and matcher == Solid.Matcher and
              ordinary_map(context.counter_vars) and ordinary_map(context.vars) and
              ordinary_map(context.iteration_vars) ->
-        {entries, state} = select(template, opts)
+        {entries, state} = select(template, opts, map_matcher)
         {entries, %{context | partials: state}}
 
       _ ->
@@ -102,9 +139,9 @@ defmodule Solid.RenderPlan do
     end
   end
 
-  defp select(template, opts) do
+  defp select(template, opts, map_matcher) do
     with true <- template.tags == Solid.Tag.default_tags(),
-         true <- Solid.Matcher.Builtins.builtin_matchers?(),
+         true <- Solid.Matcher.Builtins.builtin_matchers?(map_matcher),
          partials when partials != :fallback <- options(opts, nil) do
       {current_plan(template), partials}
     else

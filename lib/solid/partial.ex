@@ -69,12 +69,12 @@ defmodule Solid.Partial do
       {:ok, file} ->
         cache = Keyword.get(options, :cache_module, Solid.Caching.NoCache)
 
-        if is_binary(file) and is_map(context.partials) and
-             not Keyword.has_key?(options, :cache_module) and
-             is_nil(Solid.FileSystem.grammar(options)) do
-          fetch_legacy(file, context, options)
+        with true <- is_binary(file) and reusable?(context),
+             false <- Keyword.has_key?(options, :cache_module),
+             key when not is_nil(key) <- memo_key(file, options) do
+          fetch_legacy(file, key, context, options)
         else
-          {fetch(file, cache, options), context}
+          _ -> {fetch(file, cache, options), context}
         end
 
       {:error, _} = error ->
@@ -82,15 +82,38 @@ defmodule Solid.Partial do
     end
   end
 
-  defp fetch_legacy(source, %{partials: memo} = context, opts) do
+  # When a custom matcher needs the original tree, start the same bounded
+  # memo lazily inside MG loops. Every iteration still reads the file.
+  defp reusable?(%{partials: nil, render_mode: :mg, iteration_vars: vars}), do: map_size(vars) > 0
+  defp reusable?(%{partials: memo}), do: is_map(memo)
+
+  # Solid.Parser.Base extensions only parse tags. A source containing just
+  # text and output expressions uses Solid's own grammar throughout. Never
+  # skip an application's parse/1 callback or custom tag code.
+  defp memo_key(source, options) do
+    case Solid.FileSystem.grammar(options) do
+      nil ->
+        source
+
+      parser when is_atom(parser) and parser != Solid.Parser.Legacy ->
+        if :binary.match(source, "{%") == :nomatch and
+             Code.ensure_loaded?(parser) and function_exported?(parser, :__solid_excluded__, 0),
+           do: {parser, source}
+
+      _ ->
+        nil
+    end
+  end
+
+  defp fetch_legacy(source, key, %{partials: memo} = context, opts) do
     case memo do
-      %{^source => template} ->
+      %{^key => template} ->
         {{:ok, template}, context}
 
       _ ->
         case Solid.parse(source, opts) do
           {:ok, template} = result ->
-            {result, %{context | partials: memoize(memo, source, template)}}
+            {result, %{context | partials: memoize(memo || %{}, key, template)}}
 
           error ->
             {error, context}

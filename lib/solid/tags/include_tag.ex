@@ -117,18 +117,8 @@ defmodule Solid.Tags.IncludeTag do
     {[row], context}
   end
 
-  # Merge invariant values once for a read-only list partial. Pass the item
-  # separately unless an assign, an enclosing loop or parent shadows it.
   defp render_rows({items, key, args}, {:inline, entries}, context, options) do
-    vars = include_vars(args, context)
-
-    {binding, vars} =
-      if key == "parent" or is_map_key(context.vars, key) or
-           is_map_key(context.iteration_vars, key) do
-        {nil, vars}
-      else
-        {key, Map.delete(vars, key)}
-      end
+    {binding, vars} = row_scope(key, args, context)
 
     inner = %Context{
       counter_vars: vars,
@@ -138,6 +128,21 @@ defmodule Solid.Tags.IncludeTag do
 
     {rows, inner} = Solid.Renderer.render_rows(items, binding, entries, inner, options)
     {rows, Context.put_errors(context, inner.errors)}
+  end
+
+  # A custom matcher or parser needs the full template. Choose the render
+  # options once, then start each item from the same immutable context.
+  defp render_rows({[_ | _] = items, key, args}, %Solid.Template{} = template, context, options)
+       when context.render_mode == :mg and not is_struct(context.vars) and
+              not is_struct(context.iteration_vars) do
+    {binding, vars} = row_scope(key, args, context)
+    {entries, base} = Solid.RenderPlan.start(template, vars, options, :mg)
+
+    Enum.map_reduce(items, context, fn item, context ->
+      inner = if binding, do: %{base | counter_vars: Map.put(vars, binding, item)}, else: base
+      {text, inner} = Solid.Renderer.render_root(entries, inner, base.matcher_options)
+      {text, Context.put_errors(context, inner.errors)}
+    end)
   end
 
   defp render_rows({items, key, args}, template, context, options) do
@@ -153,9 +158,30 @@ defmodule Solid.Tags.IncludeTag do
     Partial.render(template, include_vars(args, context), context, options)
   end
 
+  # Pass the item separately unless an assign, an enclosing loop or parent shadows it.
+  defp row_scope(key, args, context) do
+    vars = include_vars(args, context)
+
+    if key == "parent" or is_map_key(context.vars, key) or
+         is_map_key(context.iteration_vars, key) do
+      {nil, vars}
+    else
+      {key, Map.delete(vars, key)}
+    end
+  end
+
   defp include_vars(args, context) do
-    context.counter_vars
-    |> Map.merge(args)
+    # MG host matchers follow "parent" themselves. Copying the caller's
+    # input here would leak outer arguments and turn a scope into a struct.
+    locals =
+      if context.render_mode == :mg and
+           (is_struct(context.counter_vars) or not Context.builtin_scope?(context)) do
+        args
+      else
+        Map.merge(context.counter_vars, args)
+      end
+
+    locals
     |> Map.merge(context.vars)
     |> Map.merge(context.iteration_vars)
     |> Map.put("parent", context.counter_vars)

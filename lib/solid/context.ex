@@ -10,6 +10,7 @@ defmodule Solid.Context do
             partials: nil,
             errors: [],
             matcher_module: Solid.Matcher,
+            map_matcher: nil,
             matcher_options: [],
             tags: Solid.Tag.default_tags()
 
@@ -23,6 +24,7 @@ defmodule Solid.Context do
           partials: Solid.Partial.state(),
           errors: Solid.errors(),
           matcher_module: module,
+          map_matcher: :builtin | :fallback | module | nil,
           matcher_options: keyword(),
           tags: %{String.t() => module}
         }
@@ -239,28 +241,62 @@ defmodule Solid.Context do
        when scope in [:vars, :counter_vars, :iteration_vars] do
     data = Map.fetch!(context, scope)
 
-    # A scope is not a value the template can read properties of: `size` and
-    # `first` name a variable here, never the size or first entry of the scope.
-    # So a matcher is not asked about a name a plain-map scope lacks
-    if missing_root?(data, variable) and guarded_scope?(context, scope),
-      do: {:error, :not_found},
-      else:
-        Solid.Matcher.Builtins.resolve(
-          context.matcher_module,
-          data,
-          variable,
-          opts,
-          context.render_mode
-        )
+    case context do
+      # Use the Map implementation selected at render entry, even on empty
+      # scopes. A struct still dispatches to its own protocol implementation.
+      %{render_mode: :mg, matcher_module: Solid.Matcher, map_matcher: impl}
+      when impl not in [nil, :builtin, :fallback] and is_map(data) and not is_struct(data) ->
+        Solid.Matcher.Builtins.match_scope(impl, data, variable, opts)
+
+      _ ->
+        lookup(context, scope, data, variable, opts)
+    end
   end
 
-  # `iteration_vars` and `vars` are built by Solid, always with string keys.
-  # `counter_vars` holds the render data, which a custom matcher may resolve
-  # in its own way (e.g. atom keys), so it is handed every name there
-  defp guarded_scope?(_context, scope) when scope in [:iteration_vars, :vars], do: true
+  defp lookup(context, scope, data, variable, opts) do
+    # Built-in scope maps hold bindings. Missing names such as "size"
+    # must not read virtual properties of the scope itself.
+    if missing_root?(data, variable) and guarded_scope?(context, scope) do
+      {:error, :not_found}
+    else
+      Solid.Matcher.Builtins.resolve(
+        context.matcher_module,
+        data,
+        variable,
+        opts,
+        context.render_mode
+      )
+    end
+  end
 
-  defp guarded_scope?(context, :counter_vars),
-    do: context.matcher_module == Solid.Matcher and Solid.Matcher.Builtins.builtin?(%{})
+  # MG lets host matchers resolve virtual names even on empty local scopes.
+  # Liquid only asks them for missing names on the supplied render data.
+  defp guarded_scope?(%{render_mode: :liquid}, scope) when scope in [:iteration_vars, :vars],
+    do: true
+
+  # Without an installed protocol the standalone fallback exposes virtual
+  # properties of the input map, never of Solid's own local bindings.
+  defp guarded_scope?(%{matcher_module: Solid.Matcher, map_matcher: kind}, :counter_vars)
+       when not is_nil(kind),
+       do: kind == :builtin
+
+  defp guarded_scope?(%{matcher_module: Solid.Matcher}, :counter_vars),
+    do: Solid.Matcher.Builtins.builtin?(%{})
+
+  defp guarded_scope?(_, :counter_vars), do: false
+  defp guarded_scope?(context, _scope), do: builtin_scope?(context)
+
+  @doc false
+  def builtin_scope?(%{matcher_module: Solid.Matcher, map_matcher: kind})
+      when not is_nil(kind), do: kind in [:builtin, :fallback]
+
+  def builtin_scope?(%{matcher_module: Solid.Matcher}),
+    do: Solid.Matcher.Builtins.map_matcher() in [:builtin, :fallback]
+
+  # The upstream match/2 API predates MG's option-aware host matchers.
+  # Keep its local bindings and include inheritance unchanged.
+  def builtin_scope?(%{matcher_module: module}),
+    do: not Solid.Matcher.Builtins.accepts_options?(module)
 
   defp missing_root?(data, [key | _]) when is_map(data) and not is_map_key(data, key),
     do: not is_struct(data)

@@ -216,9 +216,33 @@ defmodule Solid.Tag.IncludeTest do
       end
     }
 
-    Process.put(:files, ["a{{ x }}", "b{{ x }}", "a{{ x }}"])
-    assert render(source, %{"xs" => [1, 2, 3]}, files) == "a1b2a3"
-    assert Process.get(:files) == []
+    for opts <- [[], [parser: Solid.MGParser, matcher_module: Solid.RootLookupMatcher]] do
+      Process.put(:files, ["a{{ x }}", "b{{ x }}", "a{{ x }}"])
+      assert render(source, %{"xs" => [1, 2, 3]}, files, opts) == "a1b2a3"
+      assert Process.get(:files) == []
+    end
+  end
+
+  test "an MG loop can reuse output expressions without skipping custom parsing" do
+    files = %{"row" => "[{{ x }}]", "tag" => "{% assign x = 1 %}"}
+    ctx = %Solid.Context{render_mode: :mg, iteration_vars: %{"x" => 1}}
+    opts = [file_system: {Files, files}, parser: Solid.MGParser]
+
+    assert {{:ok, template}, cached} = Solid.Partial.load("row", ctx, opts)
+    assert cached.partials == %{{Solid.MGParser, "[{{ x }}]"} => template}
+    assert {{:ok, ^template}, ^cached} = Solid.Partial.load("row", cached, opts)
+    assert_received {:read, "row"}
+    assert_received {:read, "row"}
+    assert {{:ok, _}, ^cached} = Solid.Partial.load("tag", cached, opts)
+
+    uncached = [cache_module: Solid.Caching.NoCache] ++ opts
+    assert {{:ok, _}, ^ctx} = Solid.Partial.load("row", ctx, uncached)
+
+    for _ <- 1..2 do
+      standalone = Keyword.put(opts, :parser, CountingParser)
+      assert {{:ok, _}, ^cached} = Solid.Partial.load("row", cached, standalone)
+      assert_received {:parse, "[{{ x }}]"}
+    end
   end
 
   test "the default memo is scoped to a render, bounded and disabled by explicit NoCache" do

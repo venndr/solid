@@ -191,7 +191,14 @@ defmodule Solid do
         compile_template(text, opts, nil)
 
       Parser.Legacy ->
-        legacy_template(text, Parser.Legacy)
+        # The standalone parsec has no tag policy. When a caller restricts
+        # the grammar, use the parser that checks those options for each tag.
+        if Keyword.get(opts, :mg_syntax, true) == true and
+             (is_nil(opts[:tags]) or opts[:tags] == Solid.Tag.default_tags()) do
+          legacy_template(text, Parser.Legacy)
+        else
+          compile_template(text, opts, Parser.Legacy)
+        end
 
       parser ->
         if Code.ensure_loaded?(parser) and function_exported?(parser, :__solid_excluded__, 0) do
@@ -359,39 +366,12 @@ defmodule Solid do
   end
 
   def render_template(%Template{} = template, data, options, render_mode) do
-    options =
-      case Map.get(template, :parser) do
-        nil -> options
-        parser -> Keyword.put_new(options, :parser, parser)
-      end
-
-    {matcher, options} = render_options(options)
-
-    {entries, context} = RenderPlan.start(template, data, matcher, options, render_mode)
-    {result, context} = Renderer.render_root(entries, context, options)
+    {entries, context} = RenderPlan.start(template, data, options, render_mode)
+    {result, context} = Renderer.render_root(entries, context, context.matcher_options)
     process_result(result, context, options)
-  catch
-    {exp, result, context} when exp in [:break_exp, :continue_exp] ->
-      process_result(result, context, options)
   end
 
-  @compile {:inline, render_options: 1, default_filters: 1, process_result: 3}
-  # Resolve the caller's options once, including for any nested partials.
-  defp render_options([]), do: {Solid.Matcher, default_filters([])}
-  defp render_options([{:file_system, _}] = opts), do: {Solid.Matcher, default_filters(opts)}
-
-  defp render_options(opts) do
-    matcher = Keyword.get(opts, :matcher_module, Solid.Matcher)
-    {matcher, if(Keyword.has_key?(opts, :custom_filters), do: opts, else: default_filters(opts))}
-  end
-
-  defp default_filters(opts) do
-    case Application.get_env(:solid, :custom_filters) do
-      nil -> opts
-      custom -> [{:custom_filters, custom} | opts]
-    end
-  end
-
+  @compile {:inline, process_result: 3}
   defp process_result(result, %{errors: []}, _options), do: {:ok, result, []}
 
   defp process_result(result, context, options) do

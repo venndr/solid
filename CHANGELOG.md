@@ -1,3 +1,21 @@
+# v0.21.5-mg
+
+## MG compatibility
+
+* Keep caller data under `parent` for custom `match/3` implementations. Nested includes see
+  their own arguments, caller assignments and loop variables. A struct
+  passed to the renderer stays intact under `parent`.
+* Let custom matchers resolve computed names such as `size` on empty
+  loop and assignment scopes, as in v0.19.
+* Accept compact include names, named arguments and `with … as …`
+  bindings while respecting disabled and replaced tags.
+
+## Performance
+
+* Reuse the render setup for `include … for` rows. In MG loops using
+  custom matchers, reuse parsed partials when Solid handles the entire
+  grammar. File reads and host parser callbacks still run on each request.
+
 # v0.21.4-mg
 
 ## MG compatibility

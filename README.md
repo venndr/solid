@@ -17,7 +17,7 @@ Pin the MG release in your project's `mix.exs`.
 
 ```elixir
 defp deps do
-  [{:solid, github: "venndr/solid", tag: "v0.21.4-mg"}]
+  [{:solid, github: "venndr/solid", tag: "v0.21.5-mg"}]
 end
 ```
 
@@ -195,10 +195,17 @@ binding uses the last component of the template name. If you implement
 a custom file system, validate dynamic names before reading a partial.
 
 Inside an include, loop variables take precedence over assignments, then
-explicit arguments, then the original input. Use `parent.key` to read the
-caller's input even when `key` is shadowed. Assignments made inside the
-partial stay local. To disable `include`, remove it from `Solid.Tag.default_tags/0`
-and pass the resulting map as the `:tags` option to `Solid.parse/2`.
+explicit arguments. Assignments made inside the partial stay local. The
+built-in map matcher also inherits keys from the caller's input map.
+With a custom map matcher or a `:matcher_module` implementing `match/3`, MG keeps the caller's
+input under `parent` and lets the matcher decide how to look up missing
+names. To pass an outer partial's `item` explicitly, use
+`{% include 'inner', item: item %}` or read `{{ parent.item }}` in the inner partial.
+
+The MG grammar also accepts compact forms such as `{% includetpl %}` and
+`{% include 'card' withx asv %}`. To disable `include`, remove it from
+`Solid.Tag.default_tags/0` and pass the resulting map as the `:tags` option
+to `Solid.parse/2`.
 
 ### In-memory partials
 
@@ -242,6 +249,10 @@ settings, Solid can reuse the parse result of identical sources within one
 render, including repeated calls in a loop. It retains up to 32 sources
 and clears them at the end of the render. Set
 `cache_module: Solid.Caching.NoCache` to skip this reuse for source strings.
+
+With a `Solid.Parser.Base` extension, MG loops can also reuse raw partials
+that contain only text and output expressions. Solid runs custom tag parsers
+and standalone `parse/1` callbacks on each request for a raw source.
 
 To share parsed templates across renders with an external cache, supply an
 adapter implementing `Solid.Caching`. Solid looks up each source in that
@@ -334,15 +345,15 @@ Solid.render!(template, %{"number" => 4}, matcher_module: MyMatcher)
 
 The matcher is called with a scope and the variable's full path, e.g.
 `match(render_data, ["user", "email"], opts)` for `{{ user.email }}`. Solid looks a name up in `for`
-loop variables, then `assign`ed variables, then the render data. The matcher is asked about loop
-and `assign`ed variables only when the scope holds that name, and about every name in the render
-data, so it can resolve them its own way (e.g. atom keys or computed values).
+loop variables, then `assign`ed variables, then the render data. In MG, a custom `match/3`
+gets each scope in order until a match is found, even when the scope is empty.
+Upstream `match/2` modules and `Solid.render_with_errors/3` skip missing names
+in the loop and assignment scopes.
 
-`Solid.Matcher` reads `size` and `first` on a map as its size and first entry. A matcher that
-hands the whole render data to `Solid.Matcher` therefore renders an undefined `{{ size }}` as the
-size of the render data, and `{% increment size %}` starts counting from it, since
-`increment`/`decrement` counters are kept alongside the render data. To avoid that, look the root
-name up yourself and hand only the rest of the path to `Solid.Matcher`:
+`Solid.Matcher` reads `size` and `first` on a map as its size and first entry.
+Delegating an entire scope to it can resolve `{{ size }}` to `0` on the empty loop
+scope before reaching an assignment named `size`. To avoid that, look the root
+name up yourself and hand only the rest of the path to `Solid.Matcher`.
 
 ```elixir
 defmodule RootLookupMatcher do

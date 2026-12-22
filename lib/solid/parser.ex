@@ -454,13 +454,25 @@ defmodule Solid.Parser do
       parser ->
         with true <- function_exported?(parser, :__solid_tag__, 2),
              {:ok, [entry], rest, _, _, _} when byte_size(rest) < byte_size(context.rest) <-
-               parser.__solid_tag__(context.rest, context: %{solid: context}) do
+               parser.__solid_tag__(context.rest, context: %{solid: context}),
+             true <- use_custom_tag?(entry, context) do
           {:ok, [tag: [entry]], skip(context, byte_size(context.rest) - byte_size(rest))}
         else
           _ -> standard_tag(context)
         end
     end
   end
+
+  # Some hosts registered the bundled MG include as a custom tag. With a
+  # restricted tag set or the strict grammar, let normal dispatch check the
+  # exact name and the include policy before trying any compact syntax.
+  defp use_custom_tag?({Solid.Tag.Include, _}, context) do
+    context.opts[:mg_syntax] == true and
+      (is_nil(context.tags) or context.tags == Tag.default_tags()) and
+      Tag.enabled?("include", Solid.Tags.IncludeTag, context)
+  end
+
+  defp use_custom_tag?(_, _), do: true
 
   defp standard_tag(%ParserContext{line: line, column: column} = original) do
     case Lexer.tokenize_tag_start(original) do
@@ -502,6 +514,12 @@ defmodule Solid.Parser do
   # MG did not require a space between the keyword and its argument.
   # Retry only unknown names. A host tag or an exclusion must win, and
   # the nested body still goes through the host's parser.
+  defp legacy_prefix("include" <> _ = name, original, error) do
+    if Map.has_key?(original.tags || Tag.default_tags(), name),
+      do: error,
+      else: legacy_include(original, error)
+  end
+
   for {prefix, module} <- [
         {"if", Solid.Tags.IfTag},
         {"unless", Solid.Tags.IfTag},
@@ -540,7 +558,7 @@ defmodule Solid.Parser do
     end
   end
 
-  # Older include bindings allow the alias to touch "as", e.g. "asitem".
+  # Older includes also allow compact bindings such as "withitem asrow".
   defp legacy_include(context, error) do
     with true <- context.opts[:mg_syntax],
          true <- Solid.Tag.enabled?("include", Solid.Tags.IncludeTag, context),

@@ -39,6 +39,8 @@ defmodule Solid.Renderer do
   def to_binary(output, :liquid), do: IO.iodata_to_binary(output)
   def to_binary(output, :mg), do: IO.chardata_to_string(output)
 
+  # A page or a partial owns its break/continue boundary. The containing
+  # loop must still receive the text and errors produced before the tag.
   # A single include comprising the entire template cannot reuse its own
   # result. Nested renders, including loop bodies, still share their memo.
   def render_root([{:include, name, argument, loc}], context, options) do
@@ -46,11 +48,14 @@ defmodule Solid.Renderer do
     {result, context} = IncludeTag.render_partial(name, args, loc, context, options, :once)
     {[List.wrap(result)], context}
   catch
-    {exp, result, context} when exp in [:break_exp, :continue_exp] ->
-      throw({exp, [result], context})
+    {exp, result, context} when exp in [:break_exp, :continue_exp] -> {[result], context}
   end
 
-  def render_root(entries, context, options), do: render(entries, context, options)
+  def render_root(entries, context, options) do
+    render(entries, context, options)
+  catch
+    {exp, result, context} when exp in [:break_exp, :continue_exp] -> {result, context}
+  end
 
   # Run prepared instructions and raw parse tree entries in the same pass.
   # Keep assigns outside the context until a tag or caller can observe them.

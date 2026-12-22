@@ -104,8 +104,7 @@ defmodule Solid.Matcher.Builtins do
 
   def resolve(module, data, keys, opts) do
     cond do
-      function_exported?(module, :match, 3) or
-          (Code.ensure_loaded?(module) and function_exported?(module, :match, 3)) ->
+      accepts_options?(module) ->
         module.match(data, keys, opts)
 
       # An unconsolidated fallback protocol can return the Any module's
@@ -118,13 +117,36 @@ defmodule Solid.Matcher.Builtins do
     end
   end
 
+  @doc false
+  @compile {:inline, accepts_options?: 1}
+  def accepts_options?(module) do
+    function_exported?(module, :match, 3) or
+      (Code.ensure_loaded?(module) and function_exported?(module, :match, 3))
+  end
+
   # Host applications may replace any of the built-ins. Never bypass
   # their protocol implementations with direct field reads.
   @doc false
-  def builtin_matchers? do
-    builtin?(%{}) and builtin?([]) and builtin?("") and builtin?(nil) and
+  def builtin_matchers?(map_matcher \\ map_matcher()) do
+    map_matcher == :builtin and builtin?([]) and builtin?("") and builtin?(nil) and
       builtin?({}) and builtin?(0) and builtin?(0.0)
   end
+
+  @doc false
+  def map_matcher, do: map_matcher(Solid.Matcher.impl_for(%{}))
+
+  # With no implementations installed, an unconsolidated protocol can
+  # name Any even though resolve/4 will fall back to Default.Map.
+  @doc false
+  def map_matcher(Solid.Matcher.Any) do
+    if Code.ensure_loaded?(Solid.Matcher.Any), do: Solid.Matcher.Any, else: :fallback
+  end
+
+  def map_matcher(impl), do: if(builtin?(impl, %{}), do: :builtin, else: impl)
+
+  @doc false
+  def match_scope(impl, data, keys, opts),
+    do: impl.match(data, keys, path_options(keys, :mg, opts))
 
   @doc false
   @compile {:inline, builtin?: 1, builtin?: 2, builtin: 1}
@@ -133,8 +155,13 @@ defmodule Solid.Matcher.Builtins do
   @doc false
   def builtin?(nil, _value), do: true
 
-  def builtin?(impl, value),
-    do: impl == builtin(value) and function_exported?(impl, :__solid_builtin__, 0)
+  # A consolidated protocol can identify an implementation before the VM
+  # loads it. Check its marker before caching the choice for this render.
+  def builtin?(impl, value) do
+    impl == builtin(value) and
+      (:erlang.module_loaded(impl) or Code.ensure_loaded?(impl)) and
+      function_exported?(impl, :__solid_builtin__, 0)
+  end
 
   for {type, guard} <- [
         {List, :is_list},

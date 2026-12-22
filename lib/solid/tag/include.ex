@@ -28,15 +28,34 @@ defmodule Solid.Tag.Include do
     )
     |> tag(:binding)
 
+  ordinary =
+    ignore(choice([gap, lookahead(ascii_char([?', ?"]))]))
+    |> tag(Argument.argument(), :template)
+    |> choice([binding |> optional(named), optional(named) |> optional(binding)])
+    |> ignore(BaseTag.closing_tag())
+
+  # MG allowed adjacent names and arguments, but only supported a field
+  # with an explicit alias after named arguments. Keep that grammar separate
+  # so a misspelled tag cannot acquire the newer "for" or bare "with" forms.
+  compact =
+    ignore(space)
+    |> tag(Argument.argument(), :template)
+    |> optional(
+      optional(ignore(string(",")))
+      |> ignore(space)
+      |> concat(Argument.named_arguments())
+    )
+    |> optional(ignore(space) |> concat(Argument.with_parameter()) |> map(:with_binding))
+    |> ignore(BaseTag.closing_tag())
+
   defcombinator(
     :include,
     ignore(BaseTag.opening_tag())
     |> ignore(string("include"))
-    |> ignore(choice([gap, lookahead(ascii_char([?', ?"]))]))
-    |> tag(Argument.argument(), :template)
-    |> choice([binding |> optional(named), optional(named) |> optional(binding)])
-    |> ignore(BaseTag.closing_tag())
+    |> choice([ordinary, compact])
   )
+
+  defp with_binding({:with_parameter, pair}), do: {:binding, ["with" | pair]}
 
   @impl true
   def spec(_parser), do: parsec({__MODULE__, :include})
