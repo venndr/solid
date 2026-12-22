@@ -53,7 +53,12 @@ defmodule Solid.Tags.AssignTag do
 
   defimpl Solid.Renderable do
     def render(tag, context, options) do
-      case Solid.Argument.fetch(tag.object.argument, context, tag.object.filters, options) do
+      case Solid.Argument.fetch_assignment(
+             tag.object.argument,
+             context,
+             tag.object.filters,
+             options
+           ) do
         {:ok, new_value, context} ->
           name =
             case tag.argument do

@@ -190,7 +190,7 @@ defmodule Solid.Tags.IncludeTag do
   defp bindings(nil, _name, args, context, _options), do: {args, context}
 
   defp bindings({kind, source, key}, name, args, context, options) do
-    {:ok, value, context} = Argument.get(source, context, [], options)
+    {:ok, value, context} = Partial.binding(key && kind, source, context, options)
     key = key || Path.basename(name)
 
     if kind == "for" and is_list(value) do

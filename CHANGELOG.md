@@ -1,3 +1,23 @@
+# v0.21.6-mg
+
+## MG compatibility
+
+* Preserve whitespace-only branches in `if`, `unless`, `case` and `for`.
+* Restore v0.19 loop scope. A nonempty loop keeps the previous `forloop`
+  or the first row's metadata. A `break` or `continue` retains the interrupted
+  row. MG hides `forloop.parentloop` and `forloop.name`. Liquid still exposes both.
+* Reuse the first value list for a named `cycle`. Accept compact built-in tags,
+  branch names and conditions. An adjacent closing dash can be part of a field name.
+* Treat assigned collections as values. Restore filter errors and keep the
+  original collection when a text conversion fails before a later filter.
+* Seed counters from isolated `render` arguments and handle a host matcher
+  returning `nil`. Resolve a numeric source in `with … as …` as a field name.
+* Restore byte and iodata output for standalone `echo`. Liquid blocks keep
+  their text output.
+
+Rebuild persistent template caches after upgrading so the parser can recover
+whitespace and field names that previous versions discarded.
+
 # v0.21.5-mg
 
 ## MG compatibility

@@ -116,7 +116,8 @@ defmodule Solid.Lexer do
     {text, column} = drop_trim_marker(text, column + 2)
     {text, line, column} = drop_all_whitespace(text, line, column)
 
-    with {:ok, tag_name, text, line, column} <- tag_name(text, line, column, []),
+    with {:ok, tag_name, text, line, column} <-
+           tag_name(text, line, column, allowed_tag_names, context),
          true <- validate_tag_name(tag_name, allowed_tag_names) do
       if tag_name == "liquid" do
         {:liquid_tag, %{context | rest: text, line: line, column: column}}
@@ -170,21 +171,36 @@ defmodule Solid.Lexer do
     Enum.member?(allowed_tag_names, tag_name)
   end
 
-  # Special case for inline comment. Only tag that does not enforce a space
-  # after the tag name
-  # {% #### valid inline comment %}
-  defp tag_name("#" <> text, line, column, []), do: {:ok, "#", text, line, column + 1}
+  # Inline comments allow arbitrary text immediately after the #.
+  defp tag_name("#" <> text, line, column, _, _), do: {:ok, "#", text, line, column + 1}
 
-  defp tag_name(text, line, column, []) do
+  defp tag_name(text, line, column, allowed, context) do
     case tag_name_end(text, 0) do
       0 ->
         {:error, "Empty tag name", text, build_loc(line, column)}
 
       len ->
-        rest = binary_part(text, len, byte_size(text) - len)
-        {:ok, binary_part(text, 0, len), rest, line, column + len}
+        name = block_name(binary_part(text, 0, len), allowed, context)
+        size = byte_size(name)
+        rest = binary_part(text, size, byte_size(text) - size)
+        {:ok, name, rest, line, column + size}
     end
   end
+
+  # Branch delimiters are recognized by the enclosing block, before
+  # ordinary tag dispatch. Never split the name of a registered tag.
+  defp block_name(name, [], _), do: name
+
+  for branch <- ["elsif", "when"] do
+    defp block_name(unquote(branch) <> tail = name, allowed, context) when tail != "" do
+      if context.opts[:mg_syntax] && unquote(branch) in allowed &&
+           !Map.has_key?(context.tags || Solid.Tag.default_tags(), name),
+         do: unquote(branch),
+         else: name
+    end
+  end
+
+  defp block_name(name, _, _), do: name
 
   # A tag name is a contiguous slice ending at `%}`/`}}` (optionally with a
   # leading `-` whitespace-control marker) or the first whitespace byte, so we
@@ -269,10 +285,10 @@ defmodule Solid.Lexer do
         acc = [{:end, build_loc(line, column)} | acc]
         {:ok, Enum.reverse(acc), text, line, column}
 
-      # End of object or tag with whitespace control
+      # End of object or tag with a possible whitespace control marker
       <<"-", c, ?}, _::binary>> when c in [?}, ?%] ->
-        acc = [{:end, build_loc(line, column)} | acc]
-        {:ok, Enum.reverse(acc), text, line, column}
+        {acc, text, column} = trailing_dash(acc, text, line, column, syntax)
+        {:ok, Enum.reverse([{:end, build_loc(line, column)} | acc]), text, line, column}
 
       # Whitespace
       <<c, rest::binary>> when c in @whitespace_bytes ->
@@ -513,6 +529,41 @@ defmodule Solid.Lexer do
 
   defp number_end_float(_text, len), do: {:float, len}
 
+  # MG fields consume an adjacent dash as part of the name. A filter
+  # name or a quoted/bracketed value leaves it for whitespace control.
+  defp trailing_dash(
+         [{:identifier, %{line: line, column: start} = loc, name} | rest] = acc,
+         "-" <> tail = text,
+         line,
+         column,
+         syntax
+       )
+       when syntax != :liquid and start + byte_size(name) == column do
+    if field_end?(name, rest, syntax),
+      do: {[{:identifier, loc, name <> "-"} | rest], tail, column + 1},
+      else: {acc, text, column}
+  end
+
+  defp trailing_dash(acc, text, _, column, _), do: {acc, text, column}
+
+  defp field_end?(_, [{:pipe, _} | _], _), do: false
+  defp field_end?("reversed", _, :for), do: false
+
+  # A compact comparison or conjunction can end with a numeric literal.
+  # Until the condition is parsed, e.g. "and2.5" looks like a field path.
+  for op <- ["and", "or", "contains"] do
+    defp field_end?(unquote(op) <> n, [previous | _], :tag)
+         when elem(previous, 0) in [:identifier, :string, :integer, :float, :close_square],
+         do: not integer?(n)
+
+    defp field_end?(fraction, [{:dot, _}, {:identifier, _, unquote(op) <> n}, previous | _], :tag)
+         when elem(previous, 0) in [:identifier, :string, :integer, :float, :close_square],
+         do: not (integer?(n) and integer?(fraction))
+  end
+
+  defp field_end?(_, _, _), do: true
+  defp integer?(s), do: match?({_, ""}, Integer.parse(s))
+
   # Scan the name suffix before converting the number. That preserves
   # leading zeroes in names such as 01a without accepting a space in 1 a.
   defp tokenize_number(text, tail, prefix, line, column, acc, syntax) do
@@ -526,7 +577,7 @@ defmodule Solid.Lexer do
 
     loc = build_loc(line, column)
 
-    if len == size do
+    if len == size and not (syntax == :assign and acc == [] and type == :integer) do
       token = number_token(type, loc, binary_part(text, 0, size))
       tokenize(rest, line, column + size, [token | acc], syntax)
     else

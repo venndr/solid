@@ -184,6 +184,26 @@ defmodule Solid.MGIncludeTest do
     use Solid.Parser.Base, custom_tags: [Solid.Tag.Include]
   end
 
+  test "MG with-as looks up numeric field names while bare with still binds literals" do
+    files = %{"row" => "[{{ v }}{{ row }}]"}
+
+    for opts <- [[], [parser: RegisteredInclude], [parser: Solid.Parser.Legacy]],
+        tag <- ~w(include render) do
+      source = "{% #{tag} 'row' with 3 as v %}"
+      assert render(source, %{}, files, opts) == "[]"
+      assert render(source, %{"3" => "key"}, files, opts) == "[key]"
+      assert render("{% #{tag} 'row' with x as v %}", %{"x" => 3}, files, opts) == "[3]"
+    end
+
+    for tag <- ~w(include render) do
+      assert render("{% assign 3 = 7 %}{% #{tag} 'row' with 3 as v %}", %{}, files) == "[7]"
+      assert render("{% #{tag} 'row' with 3 %}", %{}, files) == "[3]"
+      page = Solid.parse!("{% #{tag} 'row' with 3 as v %}")
+      assert {:ok, result, []} = Solid.render_with_errors(page, %{}, file_system: {Files, files})
+      assert IO.iodata_to_binary(result) == "[3]"
+    end
+  end
+
   test "compact include cannot bypass exclusions, replacements or an exact host tag" do
     source = "{% includetpl %}"
     tags = Solid.Tag.default_tags()

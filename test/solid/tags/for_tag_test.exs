@@ -481,11 +481,14 @@ defmodule Solid.Tags.ForTagTest do
                parse(~s<{% for i in xs %} {% continue %} {% endfor %}>)
     end
 
-    test "blank for inside an if is stripped together with the if" do
+    test "Liquid strips a blank for together with the if, MG keeps the whitespace" do
       template =
         "!{% if true %}\n  {% for i in (1..2) %}\n    {% assign a = i %}\n  {% endfor %}\n{% endif %}!"
 
-      assert template |> Solid.parse!() |> Solid.render!(%{}) |> to_string() == "!!"
+      page = Solid.parse!(template)
+      assert IO.iodata_to_binary(Solid.render!(page, %{})) == "!\n  \n    \n  \n    \n  \n!"
+      assert {:ok, output, []} = Solid.render_with_errors(page, %{})
+      assert IO.iodata_to_binary(output) == "!!"
     end
   end
 end

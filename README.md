@@ -17,7 +17,7 @@ Pin the MG release in your project's `mix.exs`.
 
 ```elixir
 defp deps do
-  [{:solid, github: "venndr/solid", tag: "v0.21.5-mg"}]
+  [{:solid, github: "venndr/solid", tag: "v0.21.6-mg"}]
 end
 ```
 
@@ -36,6 +36,10 @@ MG rendering uses the v0.19 filter rules for text, collections, arithmetic and d
 MG orders every string above every number, so `"5" > 1000` is true. Integer ranges in `for` loops include both endpoints and count down when the first is larger. For example, `{% for i in (5..1) %}{{ i }}{% endfor %}` renders `54321`.
 
 MG accepts `reversed` before or after `limit` and `offset` in a `for` loop. A literal `limit: 0` keeps every item after the offset. Numeric dot access such as `a.0` reads the string key `"0"`. Use `a[0]` for the first item of a list.
+
+MG keeps whitespace-only branches, so a space inside `{% unless forloop.last %} {% endunless %}` separates items. As in v0.19, `forloop` remains visible after a nonempty loop. MG exposes seven loop fields and omits `parentloop` and `name`. Use `Solid.render_with_errors/3` for Liquid's nested loop metadata.
+
+In MG, a dash next to a variable belongs to its name. Write `{{ a -}}` with a space to trim following whitespace. A standalone `{% echo 3 %}` inserts the byte `3` in the output. Use `{{ 3 }}` for the text `3`.
 
 Use `Solid.render_with_errors/3` for upstream filter behavior, including Decimal arithmetic. Review any application-level dependency overrides when updating to Decimal 3.
 

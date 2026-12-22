@@ -163,7 +163,7 @@ defmodule Solid.Renderer do
   # Emit a literal and a filtered output in the same pass.
   defp run([text, {:out, expr} | rest], vars, %{render_mode: :mg} = context, binding, opts, acc)
        when is_binary(text) and elem(expr, 0) == :call do
-    mg_emit(:out, expr, rest, vars, context, binding, opts, [[text] | acc])
+    mg_emit(:out, :output, expr, rest, vars, context, binding, opts, [[text] | acc])
   end
 
   defp run([text | rest], vars, context, binding, opts, acc) when is_binary(text) do
@@ -205,21 +205,38 @@ defmodule Solid.Renderer do
 
   # A lookup without filters cannot signal a filter error.
   defp run([{operation, {:get, _, _} = expr} | rest], vars, context, binding, opts, acc)
-       when operation in [:out, :echo] do
+       when operation in [:out, :echo, :echo_text] do
     value = argument(expr, vars, context, binding)
-    output = stringify_lookup(value, expr, context)
-    output = if operation == :echo, do: [output], else: output
+
+    output =
+      case operation do
+        :out -> stringify_lookup(value, expr, context)
+        :echo_text -> [stringify_lookup(value, expr, context)]
+        :echo -> [Argument.echo!(value, expr, context)]
+      end
 
     run(rest, vars, context, binding, opts, [output | acc])
   end
 
+  defp run(
+         [{{:set, _} = op, expr} | rest],
+         vars,
+         %{render_mode: :mg} = context,
+         binding,
+         opts,
+         acc
+       )
+       when elem(expr, 0) == :call do
+    mg_emit(op, :value, expr, rest, vars, context, binding, opts, acc)
+  end
+
   defp run([{operation, expr} | rest], vars, %{render_mode: :mg} = context, binding, opts, acc)
-       when (operation in [:out, :echo] or elem(operation, 0) == :set) and elem(expr, 0) == :call do
-    mg_emit(operation, expr, rest, vars, context, binding, opts, acc)
+       when operation in [:out, :echo, :echo_text] and elem(expr, 0) == :call do
+    mg_emit(operation, :output, expr, rest, vars, context, binding, opts, acc)
   end
 
   defp run([{operation, expr} | rest], vars, context, binding, opts, acc)
-       when operation in [:out, :echo] or elem(operation, 0) == :set do
+       when operation in [:out, :echo, :echo_text] or elem(operation, 0) == :set do
     try do
       value(expr, vars, context, binding)
     catch
@@ -234,6 +251,16 @@ defmodule Solid.Renderer do
       value -> emit(operation, value, rest, vars, context, binding, opts, acc)
     end
   end
+
+  defp run(
+         [%Text{mg_only: true} | rest],
+         vars,
+         %{render_mode: :liquid} = context,
+         binding,
+         opts,
+         acc
+       ),
+       do: run(rest, vars, context, binding, opts, acc)
 
   defp run([%Text{text: text} | rest], vars, context, binding, opts, acc) do
     run(rest, vars, context, binding, opts, [text(text, context.render_mode) | acc])
@@ -312,9 +339,9 @@ defmodule Solid.Renderer do
 
   # Typed filters yield only numbers or strings. General filters can return
   # arbitrary data, including tuples, and always carry their updated context.
-  @compile {:inline, mg_emit: 8, emit: 8}
-  defp mg_emit(op, expr, rest, vars, context, binding, opts, acc) do
-    case mg_value(expr, vars, context, binding, :output) do
+  @compile {:inline, mg_emit: 9, emit: 8}
+  defp mg_emit(op, purpose, expr, rest, vars, context, binding, opts, acc) do
+    case mg_value(expr, vars, context, binding, purpose) do
       {result, updated} -> emit(op, result, rest, vars, updated, binding, opts, acc)
       result -> emit(op, result, rest, vars, context, binding, opts, acc)
     end
@@ -336,10 +363,13 @@ defmodule Solid.Renderer do
         stringify(value, context.render_mode) | acc
       ])
 
+  defp emit(:echo_text, value, rest, vars, context, binding, opts, acc),
+    do: run(rest, vars, context, binding, opts, [[stringify(value, context.render_mode)] | acc])
+
   defp emit(:echo, value, rest, vars, context, binding, opts, acc),
     do:
       run(rest, vars, context, binding, opts, [
-        [stringify(value, context.render_mode)] | acc
+        [Argument.echo!(value, nil, context)] | acc
       ])
 
   defp emit({:set, name}, value, rest, vars, context, binding, opts, acc),
@@ -516,7 +546,7 @@ defmodule Solid.Renderer do
 
   # Evaluate arguments before calling a filter. Only exceptions from the
   # filter itself are converted to Liquid errors.
-  defp value({:call, fun, loc, input}, vars, context, binding) do
+  defp value({:call, {_, fun}, loc, input}, vars, context, binding) do
     v = value(input, vars, context, binding)
 
     try do
@@ -539,7 +569,7 @@ defmodule Solid.Renderer do
     binary_filter(fun, loc, v, a)
   end
 
-  defp value({:call, fun, loc, input, arg1, arg2}, vars, context, binding) do
+  defp value({:call, {_, fun}, loc, input, arg1, arg2}, vars, context, binding) do
     v = value(input, vars, context, binding)
     a = value(arg1, vars, context, binding)
     b = value(arg2, vars, context, binding)
@@ -605,11 +635,8 @@ defmodule Solid.Renderer do
   # Every call instruction stores its input at index 3. Only a chain
   # needs the consumer to determine whether an intermediate value is usable.
   defp mg_value(expr, vars, context, binding, next) when elem(elem(expr, 3), 0) == :call do
-    consumer =
-      case elem(expr, 1) do
-        {_, fun} -> fun
-        fun -> fun
-      end
+    {name, _} = filter = elem(expr, 1)
+    consumer = if next == :output, do: name, else: filter
 
     case mg_value(elem(expr, 3), vars, context, binding, consumer) do
       {input, updated} ->
@@ -629,11 +656,7 @@ defmodule Solid.Renderer do
   defp with_context({_, _} = result, _), do: result
   defp with_context(result, context), do: {result, context}
 
-  # Unary operations in a cached plan are external captures. Dispatch on
-  # their names only after resolving the input.
-  defp mg_call({:call, fun, loc, _}, v, _, context, _, next) do
-    {:name, name} = Function.info(fun, :name)
-
+  defp mg_call({:call, {name, _}, loc, _}, v, _, context, _, next) do
     case name do
       :capitalize when is_binary(v) -> Solid.StringHelper.capitalize(v)
       :escape when is_binary(v) -> Solid.HTML.html_escape(v)
@@ -665,10 +688,9 @@ defmodule Solid.Renderer do
     end
   end
 
-  defp mg_call({:call, fun, loc, _, a, b}, v, vars, context, binding, next) do
+  defp mg_call({:call, {name, _}, loc, _, a, b}, v, vars, context, binding, next) do
     a = argument(a, vars, context, binding)
     b = argument(b, vars, context, binding)
-    {:name, name} = Function.info(fun, :name)
 
     if name == :slice and is_binary(v) and is_integer(a) and is_integer(b) and b >= 0,
       do: Solid.StringHelper.slice(v, a, b),

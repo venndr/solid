@@ -84,7 +84,7 @@ defmodule Solid.Tag.Include do
   defp rows(nil, _, vars, context, _), do: {vars, context}
 
   defp rows([kind, arg | names], name, vars, context, opts) do
-    {:ok, value, context} = Solid.Argument.get([arg], context, opts)
+    {:ok, value, context} = Solid.Partial.binding(List.first(names) && kind, [arg], context, opts)
     key = List.first(names) || Path.basename(name)
 
     if kind == "for" and is_list(value) do

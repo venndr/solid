@@ -406,11 +406,14 @@ defmodule Solid.Tags.CaseTagTest do
                parse(template)
     end
 
-    test "blank case inside an if is stripped together with the if" do
+    test "Liquid strips a blank case together with the if, MG keeps the whitespace" do
       template =
         "!{% if true %}\n  {% case 1 %}\n  {% when 1 %}\n    {% assign a = 1 %}\n  {% endcase %}\n{% endif %}!"
 
-      assert template |> Solid.parse!() |> Solid.render!(%{}) |> to_string() == "!!"
+      page = Solid.parse!(template)
+      assert IO.iodata_to_binary(Solid.render!(page, %{})) == "!\n  \n    \n  \n!"
+      assert {:ok, output, []} = Solid.render_with_errors(page, %{})
+      assert IO.iodata_to_binary(output) == "!!"
     end
 
     test "output in a branch that is not rendered keeps whitespace in every branch" do

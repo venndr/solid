@@ -34,13 +34,13 @@ defmodule Solid.MGSyntaxTest do
     assert IO.iodata_to_binary(output) == "empty"
   end
 
-  test "zero limits keep ranges lazy and nested loops preserve parentloop" do
+  test "zero limits keep ranges lazy and nested MG loops hide parentloop" do
     source =
       "{% for i in (1..1000000000000) limit: 0 %}{{ forloop.length }}{% break %}{% endfor %}" <>
         "{% for i in (1..2) %}{% for j in (3..1) offset:1 limit:0 reversed %}" <>
         "|{{ forloop.parentloop.index }}{{ j }}{% endfor %}{% endfor %}"
 
-    assert render(source, %{}) == "1000000000000|11|12|21|22"
+    assert render(source, %{}) == "1000000000000|1|2|1|2"
   end
 
   test "numeric dot keys keep their spelling and differ from bracket indices" do

@@ -26,9 +26,9 @@ defmodule Solid.RenderPlan do
 
   @type t :: [term()]
 
-  # Older plans folded blank and empty before the render mode was known.
-  # The cached tree still has the original literals and source locations.
-  @version 1
+  # Older plans did not retain the filter name for every arity or distinguish
+  # a static continue from a completed row. Rebuild them from the cached tree.
+  @version 2
   def version, do: @version
 
   # Use only functions exported by the library. Template input never creates
@@ -41,7 +41,7 @@ defmodule Solid.RenderPlan do
                 arity == 1 or name not in @property_filters,
                 into: %{} do
               fun = Function.capture(StandardFilter, name, arity)
-              {{Atom.to_string(name), arity}, if(arity == 2, do: {name, fun}, else: fun)}
+              {{Atom.to_string(name), arity}, {name, fun}}
             end)
 
   @names Map.new(StandardFilter.__info__(:functions), fn {name, _} -> {name, true} end)
@@ -272,7 +272,9 @@ defmodule Solid.RenderPlan do
 
   defp read_only?([]), do: true
   defp read_only?([text | rest]) when is_binary(text), do: read_only?(rest)
-  defp read_only?([{op, _} | rest]) when op in [:out, :echo, :emit], do: read_only?(rest)
+
+  defp read_only?([{op, _} | rest]) when op in [:out, :echo, :echo_text, :emit],
+    do: read_only?(rest)
 
   defp read_only?([{:branch, _, yes, no} | rest]),
     do: read_only?(yes) and read_only?(no) and read_only?(rest)
@@ -392,8 +394,13 @@ defmodule Solid.RenderPlan do
   end
 
   defp body(entries), do: :lists.map(&entry/1, entries)
+  defp entry(%Text{mg_only: true} = text), do: text
   defp entry(%Text{text: text}), do: text
   defp entry(%Object{} = object), do: expression(:out, object, object)
+
+  defp entry(%EchoTag{format: :text, object: object} = tag),
+    do: expression(:echo_text, object, tag)
+
   defp entry(%EchoTag{object: object} = tag), do: expression(:echo, object, tag)
 
   defp entry(%AssignTag{argument: %Variable{original_name: name}, object: object} = tag),
@@ -546,7 +553,7 @@ defmodule Solid.RenderPlan do
   defp static_row([text | rest], acc) when is_binary(text), do: static_row(rest, [text | acc])
   defp static_row([{:emit, out} | rest], acc), do: static_row(rest, [out | acc])
   defp static_row([%BreakTag{} | _], acc), do: {:once, :lists.reverse([[] | acc])}
-  defp static_row([%ContinueTag{} | _], acc), do: {:repeat, :lists.reverse([[] | acc])}
+  defp static_row([%ContinueTag{} | _], acc), do: {:continue, :lists.reverse([[] | acc])}
   defp static_row(_, _), do: :dynamic
 
   defp block(entries), do: {:block, body(entries)}
@@ -570,7 +577,9 @@ defmodule Solid.RenderPlan do
   defp simple_loop?({:call, _, _, input, a, b}),
     do: simple_loop?(input) and simple_loop?(a) and simple_loop?(b)
 
-  defp simple_loop?({op, expr}) when op in [:out, :echo, :truthy], do: simple_loop?(expr)
+  defp simple_loop?({op, expr}) when op in [:out, :echo, :echo_text, :truthy],
+    do: simple_loop?(expr)
+
   defp simple_loop?({{:set, _}, expr}), do: simple_loop?(expr)
   defp simple_loop?(%Literal.Blank{}), do: true
   defp simple_loop?(%Literal.Empty{}), do: true

@@ -219,6 +219,20 @@ defmodule Solid.Partial do
     end
   end
 
+  # In MG, the source of a "with ... as" binding was parsed as a field.
+  # Even a bare number looked up a string key rather than supplying a number.
+  def binding(kind, %Solid.Literal{value: number}, %{render_mode: :mg} = context, opts)
+      when kind in [:with, "with"] and is_number(number),
+      do: binding(kind, [value: number], context, opts)
+
+  def binding(kind, [value: number], %{render_mode: :mg} = context, opts)
+      when kind in [:with, "with"] and is_number(number) do
+    fields = String.split(to_string(number), ".")
+    Argument.get([field: fields], context, opts)
+  end
+
+  def binding(_, source, context, opts), do: Argument.get(source, context, [], opts)
+
   def bindings([], context, _options), do: {%{}, context}
   def bindings(args, context, _options) when args == %{}, do: {%{}, context}
 

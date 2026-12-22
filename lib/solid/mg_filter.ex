@@ -35,10 +35,13 @@ defmodule Solid.MGFilter do
   defp usable?(value, :output) when is_number(value) or is_atom(value), do: true
   defp usable?(value, :output), do: printable?(value)
 
-  defp usable?(value, fun) when is_function(fun) do
-    {:name, name} = Function.info(fun, :name)
-    usable?(value, Atom.to_string(name))
-  end
+  # When a text conversion fails, MG can still count, test or assign the
+  # original collection. Keep Liquid's fallback if the result must instead
+  # be printed directly. A join always needs printable elements.
+  defp usable?(value, {name, _}), do: intermediate?(value, name)
+  defp usable?(value, %Solid.Filter{function: name}), do: intermediate?(value, name)
+
+  defp usable?(value, name) when is_atom(name), do: usable?(value, Atom.to_string(name))
 
   defp usable?(value, "size"), do: is_list(value)
 
@@ -49,6 +52,9 @@ defmodule Solid.MGFilter do
     do: printable?(value)
 
   defp usable?(_, _), do: true
+
+  defp intermediate?(value, name) when is_list(value) and name not in ["join", :join], do: true
+  defp intermediate?(value, name), do: usable?(value, name)
 
   @properties ~w(compact map sort sort_natural uniq where reject has find find_index)
   # Resolve fixed-arity MG calls at compile time. Property filters and optional
@@ -65,9 +71,10 @@ defmodule Solid.MGFilter do
     fun = Map.get(@filters, {name, arity})
 
     cond do
-      # Keep the option-aware matcher path for struct property filters.
-      name in @properties and
-        arity > 1 and matched_structs?(input) ->
+      # For typed assignments, a missing Access callback was a filter
+      # error. Keep Liquid's matcher path for output and new filters.
+      name in @properties and arity > 1 and (next != :value or is_nil(fun)) and
+          matched_structs?(input) ->
         :fallback
 
       is_nil(fun) ->

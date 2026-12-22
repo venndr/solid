@@ -6,7 +6,7 @@ defmodule Solid.Tags.RenderTag do
           loc: Loc.t(),
           template: binary | keyword,
           arguments:
-            {:with, {source :: Argument.t(), destination :: binary}}
+            {:with | :with_default, {source :: Argument.t(), destination :: binary}}
             | {:for, {source :: Argument.t(), destination :: binary}}
             | %{binary => Argument.t()}
             | {:mg, list()}
@@ -44,6 +44,9 @@ defmodule Solid.Tags.RenderTag do
       case tokens do
         [{:identifier, _, "as"}, {:identifier, _, key}, {:end, _}] ->
           {:ok, {type, {first, key}}}
+
+        [{:end, _}] when type == :with and is_number(first.value) ->
+          {:ok, {:with_default, {first, template}}}
 
         [{:end, _}] ->
           {:ok, {type, {first, template}}}
@@ -127,7 +130,7 @@ defmodule Solid.Tags.RenderTag do
     end
 
     defp render_bindings({kind, {source, destination}}, template, context, options) do
-      {:ok, value, context} = Argument.get(source, context, [], options)
+      {:ok, value, context} = Partial.binding(kind, source, context, options)
 
       if kind == :for and is_list(value) do
         count = length(value)
@@ -155,7 +158,13 @@ defmodule Solid.Tags.RenderTag do
     end
 
     defp render_one(vars, template, context, options) do
-      {row, context} = Partial.render(template, %Context{vars: vars}, context, options)
+      # MG rendered arguments as the input map. Counter changes remain local.
+      inner =
+        if context.render_mode == :mg,
+          do: %Context{counter_vars: vars},
+          else: %Context{vars: vars}
+
+      {row, context} = Partial.render(template, inner, context, options)
       {[row], context}
     end
 

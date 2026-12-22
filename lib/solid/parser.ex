@@ -426,6 +426,23 @@ defmodule Solid.Parser do
   @spec remove_text(parse_tree) :: parse_tree
   def remove_text(entries), do: Enum.reject(entries, &match?(%Solid.Text{}, &1))
 
+  # A single template may be rendered in either mode. Delay Liquid's
+  # suppression of whitespace-only blocks until the renderer knows the mode.
+  @doc false
+  def blank_body(entries, context) do
+    # Liquid blocks and table rows have no MG equivalent. A blank
+    # tablerow still emits its HTML wrappers.
+    if context.opts[:mg_syntax] && context.mode != :liquid_tag &&
+         !Enum.any?(entries, &match?(%Solid.Tags.TablerowTag{}, &1)) do
+      Enum.map(entries, fn
+        %Text{} = text -> %{text | mg_only: true}
+        entry -> entry
+      end)
+    else
+      remove_text(entries)
+    end
+  end
+
   defp object(context) do
     case Lexer.tokenize_object(context) do
       {:ok, tokens, context} ->
@@ -520,11 +537,23 @@ defmodule Solid.Parser do
       else: legacy_include(original, error)
   end
 
+  defp legacy_prefix("render" <> _ = name, original, error) do
+    if Map.has_key?(original.tags || Tag.default_tags(), name),
+      do: error,
+      else: legacy_render(original, error)
+  end
+
   for {prefix, module} <- [
         {"if", Solid.Tags.IfTag},
         {"unless", Solid.Tags.IfTag},
         {"for", Solid.Tags.ForTag},
-        {"assign", Solid.Tags.AssignTag}
+        {"assign", Solid.Tags.AssignTag},
+        {"capture", Solid.Tags.CaptureTag},
+        {"case", Solid.Tags.CaseTag},
+        {"cycle", Solid.Tags.CycleTag},
+        {"echo", Solid.Tags.EchoTag},
+        {"increment", Solid.Tags.CounterTag},
+        {"decrement", Solid.Tags.CounterTag}
       ] do
     defp legacy_prefix(unquote(prefix) <> suffix = name, original, {_, _, _, context} = error)
          when suffix != "" do

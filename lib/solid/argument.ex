@@ -152,7 +152,9 @@ defmodule Solid.Argument do
 
   @doc "Similar to get/4 but outputs a printable representation"
   @spec render(t, Context.t(), [Filter.t()], Keyword.t()) :: {:ok, binary, Context.t()}
-  def render(arg, context, filters, opts \\ []) do
+  @spec render(t, Context.t(), [Filter.t()], Keyword.t(), :text | :echo) ::
+          {:ok, iodata | byte, Context.t()}
+  def render(arg, context, filters, opts \\ [], format \\ :text) do
     {:ok, value, context} = get(arg, context, filters, opts)
 
     text =
@@ -168,11 +170,27 @@ defmodule Solid.Argument do
             stringify!(value, if(liquid_syntax?(filters), do: :liquid, else: :mg))
         end
       else
-        stringify!(value, context.render_mode)
+        if format == :echo,
+          do: echo!(value, nil, context),
+          else: stringify!(value, context.render_mode)
       end
 
     {:ok, text, context}
   end
+
+  # MG inserts the result of echo directly into the iolist. Preserve valid
+  # bytes and nested iodata, keeping text output for unsupported values.
+  @doc false
+  def echo!(byte, _, %{render_mode: :mg}) when is_integer(byte) and byte in 0..255, do: byte
+
+  def echo!(list, _, %{render_mode: :mg}) when is_list(list) do
+    _ = :erlang.iolist_size(list)
+    list
+  rescue
+    ArgumentError -> stringify!(list, :mg)
+  end
+
+  def echo!(value, expr, context), do: stringify_lookup!(value, expr, context)
 
   @doc false
   def liquid_syntax?(filters) do
@@ -298,6 +316,10 @@ defmodule Solid.Argument do
 
   def fetch(arg, context, filters, opts), do: do_fetch(arg, context, filters, opts, :output)
 
+  @doc false
+  def fetch_assignment(arg, context, filters, opts),
+    do: do_fetch(arg, context, filters, opts, :value)
+
   # The old parser reserved `empty` but treated `blank` as a variable name.
   defp do_fetch(
          %Literal{value: %Literal.Blank{}, loc: loc},
@@ -396,7 +418,12 @@ defmodule Solid.Argument do
           {StandardFilter.apply(filter.function, args, filter.loc, opts), context}
 
         true ->
-          next = if filters == [], do: purpose, else: hd(filters).function
+          next =
+            case filters do
+              [] -> purpose
+              [filter] when purpose == :output -> filter.function
+              [filter | _] -> filter
+            end
 
           case StandardFilter.apply(filter.function, args, filter.loc, opts, {:mg, next}) do
             :fallback ->

@@ -29,7 +29,7 @@ defmodule Solid.ConditionExpression do
         [{:comparison, _, operator} | rest] ->
           with {:ok, second_argument, second_filters, rest} <-
                  parse_argument(rest, opts) do
-            case rest do
+            case operator(rest, opts) do
               [{:end, _}] ->
                 {:ok,
                  %Solid.BinaryCondition{
@@ -74,6 +74,20 @@ defmodule Solid.ConditionExpression do
       [{:comparison, loc, :contains} | operand(suffix, right, rest)]
     else
       tokens
+    end
+  end
+
+  # Split a compact conjunction only in operator position. An operand
+  # such as "order" or "android" is still a complete variable name.
+  for relation <- ["and", "or"] do
+    defp operator([{:identifier, loc, unquote(relation) <> suffix} | rest] = tokens, opts)
+         when suffix != "" do
+      if opts[:mg_syntax] do
+        right = %{loc | column: loc.column + unquote(byte_size(relation))}
+        [{:identifier, loc, unquote(relation)} | operand(suffix, right, rest)]
+      else
+        tokens
+      end
     end
   end
 

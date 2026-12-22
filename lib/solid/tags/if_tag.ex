@@ -58,17 +58,17 @@ defmodule Solid.Tags.IfTag do
         loc: loc
       }
 
-      {:ok, remove_blank_text_if_blank(tag), context}
+      {:ok, mark_blank_body(tag, context), context}
     end
   end
 
-  # Whitespace is stripped from every branch, or from none: a branch that is
+  # Liquid strips whitespace from every branch, or from none: a branch that is
   # blank on its own keeps its whitespace when another branch has output, even
   # if that other branch is never rendered.
   #
   # The result is stored in `blank` so that an enclosing tag reads it instead of
   # walking this tag's branches again
-  defp remove_blank_text_if_blank(tag) do
+  defp mark_blank_body(tag, context) do
     blank =
       Solid.Block.blank?(tag.body) and
         Enum.all?(tag.elsifs, fn {_condition, body} -> Solid.Block.blank?(body) end) and
@@ -77,10 +77,12 @@ defmodule Solid.Tags.IfTag do
     if blank do
       %{
         tag
-        | body: Parser.remove_text(tag.body),
+        | body: Parser.blank_body(tag.body, context),
           elsifs:
-            Enum.map(tag.elsifs, fn {condition, body} -> {condition, Parser.remove_text(body)} end),
-          else_body: Parser.remove_text(tag.else_body),
+            Enum.map(tag.elsifs, fn {condition, body} ->
+              {condition, Parser.blank_body(body, context)}
+            end),
+          else_body: Parser.blank_body(tag.else_body, context),
           blank: true
       }
     else

@@ -53,22 +53,22 @@ defmodule Solid.Tags.ForTag do
         else_body: else_body
       }
 
-      {:ok, remove_blank_text_if_blank(tag), context}
+      {:ok, mark_blank_body(tag, context), context}
     end
   end
 
-  # Whitespace is stripped from both the loop body and the else body, or from
+  # Liquid strips whitespace from both the loop body and the else body, or from
   # neither: a body that is blank on its own keeps its whitespace when the other
   # one has output.
   #
   # The result is stored in `blank` so that an enclosing tag reads it instead of
   # walking this tag's bodies again
-  defp remove_blank_text_if_blank(tag) do
+  defp mark_blank_body(tag, context) do
     if Solid.Block.blank?(tag.body) and Solid.Block.blank?(tag.else_body) do
       %{
         tag
-        | body: Parser.remove_text(tag.body),
-          else_body: Parser.remove_text(tag.else_body),
+        | body: Parser.blank_body(tag.body, context),
+          else_body: Parser.blank_body(tag.else_body, context),
           blank: true
       }
     else
@@ -195,8 +195,8 @@ defmodule Solid.Tags.ForTag do
       values = enumerable(value, context.render_mode)
 
       case apply_parameters(values, tag, name, context, options) do
-        {:ok, values, context} ->
-          do_for(values, tag, name, context, options)
+        {:ok, values, size, context} ->
+          do_for(values, tag, name, size, context, options)
 
         {:error, message, context} ->
           exception = %Solid.ArgumentError{loc: tag.loc, message: message}
@@ -205,35 +205,41 @@ defmodule Solid.Tags.ForTag do
       end
     end
 
-    defp do_for([], tag, _for_name, context, _options), do: {tag.else_body, context}
+    defp do_for([], tag, _for_name, _size, context, _options), do: {tag.else_body, context}
 
-    # Planned list loops with no outer bindings need no iteration state to restore.
+    # Planned list loops do not need a metadata map for every item.
     defp do_for(
            values,
            %{body: {:items, body}} = tag,
            _,
+           size,
            %{iteration_vars: vars} = context,
            options
          )
          when is_list(values) and map_size(vars) == 0 do
-      Solid.Renderer.render_items(values, tag.variable.identifier, body, context, options)
+      key = tag.variable.identifier
+      {rows, context} = Solid.Renderer.render_items(values, key, body, context, options)
+      {rows, remember_loop(context, key, size, :repeat)}
     end
 
-    defp do_for(enumerable, tag, for_name, context, options) do
+    defp do_for(enumerable, tag, for_name, size, context, options) do
       key = tag.variable.identifier
-      parent = Map.get(context.iteration_vars, "forloop")
+      initial = context.iteration_vars
 
       {rows, context} =
         case tag.body do
           {:once, row} ->
-            {[Solid.Renderer.static_row(row, context.render_mode)], context}
+            {[Solid.Renderer.static_row(row, context.render_mode)],
+             remember_loop(context, key, size, :once)}
 
-          {:repeat, row} ->
+          {kind, row} when kind in [:repeat, :continue] ->
             row = Solid.Renderer.static_row(row, context.render_mode)
-            {List.duplicate(row, count(enumerable)), context}
+
+            {List.duplicate(row, size), remember_loop(context, key, size, kind)}
 
           {:items, body} when is_list(enumerable) ->
-            Solid.Renderer.render_items(enumerable, key, body, context, options)
+            {rows, context} = Solid.Renderer.render_items(enumerable, key, body, context, options)
+            {rows, remember_loop(context, key, size, :repeat)}
 
           body ->
             body =
@@ -242,7 +248,7 @@ defmodule Solid.Tags.ForTag do
                 entries -> entries
               end
 
-            loop = {key, count(enumerable), parent, for_name}
+            loop = {key, size, initial, for_name}
             {rows, context} = render_rows(enumerable, 0, loop, body, context, options, [])
             {:lists.reverse(rows), context}
         end
@@ -250,19 +256,46 @@ defmodule Solid.Tags.ForTag do
       iteration_vars = Map.delete(context.iteration_vars, key)
 
       iteration_vars =
-        if key != "forloop" and parent != nil do
-          Map.put(iteration_vars, "forloop", parent)
-        else
-          Map.delete(iteration_vars, "forloop")
+        cond do
+          context.render_mode == :mg ->
+            iteration_vars
+
+          key != "forloop" and initial["forloop"] != nil ->
+            Map.put(iteration_vars, "forloop", initial["forloop"])
+
+          true ->
+            Map.delete(iteration_vars, "forloop")
         end
 
       {rows, %{context | iteration_vars: iteration_vars}}
     end
 
-    defp count(%Range{} = range), do: Range.size(range)
-    defp count(values), do: length(values)
+    # MG restored the previous forloop after each completed row. Without
+    # a previous value the first row remains visible. A break or continue
+    # skips that restoration, leaving the interrupted row instead.
+    defp remember_loop(%{render_mode: :mg, iteration_vars: vars} = context, key, length, kind)
+         when key != "forloop" and (kind != :repeat or not is_map_key(vars, "forloop")) do
+      index = if kind == :continue, do: length - 1, else: 0
+      %{context | iteration_vars: Map.put(vars, "forloop", loop_fields(index, length))}
+    end
 
-    defp render_rows([], _index, _loop, _body, context, _options, acc), do: {acc, context}
+    defp remember_loop(context, _, _, _), do: context
+
+    # Each row overwrites forloop before it can be read. Carry the scope
+    # to restore and write it once at the end, instead of twice per row.
+    defp render_rows(
+           [],
+           _,
+           {_, _, %{"forloop" => saved}, _},
+           _,
+           %{render_mode: :mg} = context,
+           _,
+           acc
+         ) do
+      {acc, %{context | iteration_vars: Map.put(context.iteration_vars, "forloop", saved)}}
+    end
+
+    defp render_rows([], _, _, _, context, _, acc), do: {acc, context}
 
     defp render_rows([value | rest], index, loop, body, context, options, acc) do
       render_row(value, rest, index, loop, body, context, options, acc)
@@ -283,14 +316,21 @@ defmodule Solid.Tags.ForTag do
     end
 
     defp render_row(value, rest, index, loop, body, context, options, acc) do
-      {key, length, parent, for_name} = loop
+      {key, length, initial, for_name} = loop
       vars = Map.put(context.iteration_vars, key, value)
 
       vars =
         if key == "forloop" do
           vars
         else
-          Map.put(vars, "forloop", build_forloop_map(index, length, parent, for_name))
+          fields = loop_fields(index, length)
+
+          fields =
+            if context.render_mode == :mg,
+              do: fields,
+              else: Map.merge(fields, %{"parentloop" => initial["forloop"], "name" => for_name})
+
+          Map.put(vars, "forloop", fields)
         end
 
       result =
@@ -298,16 +338,32 @@ defmodule Solid.Tags.ForTag do
           Solid.Renderer.render(body, %{context | iteration_vars: vars}, options)
         catch
           {:break_exp, row, context} -> {:break, row, context}
-          {:continue_exp, row, context} -> {row, context}
+          {:continue_exp, row, context} -> {:continue, row, context}
         end
 
       case result do
-        {:break, row, context} -> {[row | acc], context}
-        {row, context} -> render_rows(rest, index + 1, loop, body, context, options, [row | acc])
+        {:break, row, context} ->
+          {[row | acc], context}
+
+        {:continue, row, context} ->
+          loop =
+            if context.render_mode == :mg,
+              do: put_elem(loop, 2, context.iteration_vars),
+              else: loop
+
+          render_rows(rest, index + 1, loop, body, context, options, [row | acc])
+
+        {row, context} ->
+          loop =
+            if index == 0 and context.render_mode == :mg and not is_map_key(initial, "forloop"),
+              do: put_elem(loop, 2, context.iteration_vars),
+              else: loop
+
+          render_rows(rest, index + 1, loop, body, context, options, [row | acc])
       end
     end
 
-    defp build_forloop_map(index, length, parentloop, forloop_name) do
+    defp loop_fields(index, length) do
       %{
         "index" => index + 1,
         "index0" => index,
@@ -315,9 +371,7 @@ defmodule Solid.Tags.ForTag do
         "rindex0" => length - index - 1,
         "first" => index == 0,
         "last" => length == index + 1,
-        "length" => length,
-        "parentloop" => parentloop,
-        "name" => forloop_name
+        "length" => length
       }
     end
 
@@ -360,13 +414,14 @@ defmodule Solid.Tags.ForTag do
       size = Range.size(range)
       registers = Map.put(context.registers, name, size)
       values = if size == 0, do: [], else: apply_reversed(range, tag)
-      {:ok, values, %{context | registers: registers}}
+      {:ok, values, size, %{context | registers: registers}}
     end
 
     defp apply_parameters(enumerable, %{parameters: params} = tag, for_name, context, _options)
          when is_list(enumerable) and map_size(params) == 0 do
-      registers = Map.put(context.registers, for_name, length(enumerable))
-      {:ok, apply_reversed(enumerable, tag), %{context | registers: registers}}
+      size = length(enumerable)
+      registers = Map.put(context.registers, for_name, size)
+      {:ok, apply_reversed(enumerable, tag), size, %{context | registers: registers}}
     end
 
     defp apply_parameters(enumerable, tag, for_name, context, options) do
@@ -375,9 +430,10 @@ defmodule Solid.Tags.ForTag do
         to = if limit, do: from + limit
         segment = CollectionSlice.slice(enumerable, from, to)
         # `offset: continue` resumes where this segment ends
-        next_offset = from + Enum.count(segment)
+        size = Enum.count(segment)
+        next_offset = from + size
         context = %{context | registers: Map.put(context.registers, for_name, next_offset)}
-        {:ok, apply_reversed(segment, tag), context}
+        {:ok, apply_reversed(segment, tag), size, context}
       end
     end
 

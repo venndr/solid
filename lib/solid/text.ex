@@ -1,9 +1,11 @@
 defmodule Solid.Text do
   @enforce_keys [:loc, :text]
-  defstruct [:loc, :text]
-  @type t :: %__MODULE__{loc: Solid.Parser.Loc.t(), text: binary}
+  defstruct [:loc, :text, mg_only: false]
+  @type t :: %__MODULE__{loc: Solid.Parser.Loc.t(), text: binary, mg_only: boolean}
 
   defimpl Solid.Renderable do
+    def render(%{mg_only: true}, %{render_mode: :liquid} = context, _), do: {"", context}
+
     def render(text, context, _options) do
       {text.text, context}
     end

@@ -19,7 +19,7 @@ defmodule Solid.Tags.CaseTag do
          {:ok, argument, [{:end, _}]} <- Argument.parse(tokens),
          {:ok, leading_body, cases, context} <- parse_cases(context) do
       tag = %__MODULE__{loc: loc, argument: argument, cases: cases}
-      {:ok, remove_blank_text_if_blank(tag, leading_body), context}
+      {:ok, mark_blank_body(tag, leading_body, context), context}
     else
       {:ok, _argument, rest} -> {:error, "Unexpected token", Parser.meta_head(rest)}
       {:error, reason, _rest, loc} -> {:error, reason, loc}
@@ -27,21 +27,23 @@ defmodule Solid.Tags.CaseTag do
     end
   end
 
-  # Whitespace is stripped from every branch, or from none: a branch that is
+  # Liquid strips whitespace from every branch, or from none: a branch that is
   # blank on its own keeps its whitespace when another branch has output, even
   # if that other branch is never rendered. What comes before the first `when`
   # is never rendered either, but output there also keeps the whitespace.
   #
   # The result is stored in `blank` so that an enclosing tag reads it instead of
   # walking this tag's branches again
-  defp remove_blank_text_if_blank(tag, leading_body) do
+  defp mark_blank_body(tag, leading_body, context) do
     blank =
       Solid.Block.blank?(leading_body) and
         Enum.all?(tag.cases, fn {_arguments, body} -> Solid.Block.blank?(body) end)
 
     if blank do
       cases =
-        Enum.map(tag.cases, fn {arguments, body} -> {arguments, Parser.remove_text(body)} end)
+        Enum.map(tag.cases, fn {arguments, body} ->
+          {arguments, Parser.blank_body(body, context)}
+        end)
 
       %{tag | cases: cases, blank: true}
     else

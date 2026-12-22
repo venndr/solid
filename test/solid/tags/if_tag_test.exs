@@ -495,18 +495,22 @@ defmodule Solid.Tags.IfTagTest do
   describe "rendering whitespace in blank bodies" do
     defp render(template), do: template |> Solid.parse!() |> Solid.render!(%{}) |> to_string()
 
-    test "nested if blocks with only assigns render nothing" do
+    test "nested if blocks with only assigns preserve whitespace in MG" do
       template =
         "!{% if true %}\n\n{% assign bar = 'foo' %}\n{% if true %}\n\n\n    {% assign foo = 'bar' %}\n\n{% endif %}\n\n\n{% endif %}!"
 
-      assert render(template) == "!!"
+      assert render(template) == "!\n\n\n\n\n\n    \n\n\n\n\n!"
+      assert {:ok, output, []} = Solid.render_with_errors(Solid.parse!(template), %{})
+      assert IO.iodata_to_binary(output) == "!!"
     end
 
-    test "nested unless blocks with only assigns render nothing" do
+    test "nested unless blocks with only assigns preserve whitespace in MG" do
       template =
         "!{% unless false %}\n\n{% assign bar = 'foo' %}\n{% unless false %}\n\n\n    {% assign foo = 'bar' %}\n\n{% endunless %}\n\n\n{% endunless %}!"
 
-      assert render(template) == "!!"
+      assert render(template) == "!\n\n\n\n\n\n    \n\n\n\n\n!"
+      assert {:ok, output, []} = Solid.render_with_errors(Solid.parse!(template), %{})
+      assert IO.iodata_to_binary(output) == "!!"
     end
 
     test "output in a branch that is not rendered keeps whitespace in every branch" do

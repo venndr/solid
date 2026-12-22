@@ -153,6 +153,7 @@ defmodule Solid.Context do
     case get_from_scope(context, :counter_vars, name, context.matcher_options) do
       {:ok, value} -> value
       {:error, :not_found} -> nil
+      nil when context.render_mode == :mg -> nil
     end
   end
 
@@ -220,6 +221,8 @@ defmodule Solid.Context do
         limit = map_size(cycle_map)
         next_index = if current_index + 1 < limit, do: current_index + 1, else: 0
 
+        # A named MG cycle owns the first list supplied for that name.
+        values = if context.render_mode == :mg, do: cycle_map, else: values
         cycle_state = %{context.cycle_state | name => {next_index, values}}
 
         {%{context | cycle_state: cycle_state}, Map.get(values, next_index)}
