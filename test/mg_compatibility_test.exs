@@ -151,7 +151,7 @@ defmodule Solid.MGCompatibilityTest do
     end
   end
 
-  test "property filters pass render options to custom matchers" do
+  test "Liquid property filters and MG fallbacks pass render options to custom matchers" do
     people = [%Person{name: "Z"}, %Person{name: "A"}, %Person{name: "Z"}]
 
     source = """
@@ -166,8 +166,30 @@ defmodule Solid.MGCompatibilityTest do
 
     for opts <- [[prefix: "Hi "], [prefix: "Hi ", strict_variables: true]] do
       assert {:ok, result} = Solid.render(page, %{"people" => people}, opts)
+      assert IO.iodata_to_binary(result) == "Hi A,Hi Z\n3\ntrue\n1\nHi A\n"
+
+      assert {:ok, result, []} = Solid.render_with_errors(page, %{"people" => people}, opts)
       assert IO.iodata_to_binary(result) == "Hi A,Hi Z\n2\ntrue\n1\nHi A\n"
     end
+  end
+
+  test "MG where uses the struct's own keys and preserves errors before size" do
+    data = %{"people" => [%Person{name: "Z"}, %Person{name: "A"}, %Person{name: "Z"}]}
+    opts = [prefix: "Hi ", strict_filters: true]
+
+    page =
+      Solid.parse!(
+        "{{ people | where: 'name' }}|{{ people | where: 'name' | size }}|" <>
+          "{{ people | where: 'name', 'Hi Z' | size }}|{{ people | where: 'name', nil | size }}"
+      )
+
+    assert {:error,
+            [
+              %Solid.UndefinedFilterError{filter: "where"},
+              %Solid.UndefinedFilterError{filter: "where"}
+            ], result} = Solid.render(page, data, opts)
+
+    assert IO.iodata_to_binary(result) == "|0|3|3"
   end
 
   defmodule CountingParser do

@@ -418,12 +418,7 @@ defmodule Solid.Argument do
           {StandardFilter.apply(filter.function, args, filter.loc, opts), context}
 
         true ->
-          next =
-            case filters do
-              [] -> purpose
-              [filter] when purpose == :output -> filter.function
-              [filter | _] -> filter
-            end
+          next = Solid.MGFilter.consumer(filter.function, args, filters, purpose, opts)
 
           case StandardFilter.apply(filter.function, args, filter.loc, opts, {:mg, next}) do
             :fallback ->

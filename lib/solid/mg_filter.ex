@@ -57,6 +57,52 @@ defmodule Solid.MGFilter do
   defp intermediate?(value, name), do: usable?(value, name)
 
   @properties ~w(compact map sort sort_natural uniq where reject has find find_index)
+
+  # Legacy where/2 looks for the key in the map itself, even on a struct.
+  def consumer("where", [[%_{} | _], _], _, _, _), do: :value
+
+  # A bare find assignment can be dereferenced as a single record. The
+  # old list would have raised on that access, so retain the host lookup.
+  def consumer("find", [[%_{} | _], _ | _], [], :value, _), do: :output
+
+  def consumer(name, [[%_{} | _], _ | _], filters, purpose, opts) when name in @properties do
+    custom = opts[:custom_filters] || Application.get_env(:solid, :custom_filters)
+    property_consumer(filters, purpose, custom)
+  end
+
+  def consumer(_, _, [], purpose, _), do: purpose
+  def consumer(_, _, [filter], :output, _), do: filter.function
+  def consumer(_, _, [filter | _], _, _), do: filter
+
+  # A list of structs can survive a failed property access in MG if
+  # it is stored, tested or counted. Printing or joining it could raise.
+  defp property_consumer([], purpose, _), do: purpose
+
+  defp property_consumer([%{function: name} | _], _, _)
+       when name in ~w(size plus minus round date at_most), do: :value
+
+  defp property_consumer([%{function: name} | _], _, _)
+       when name in ~w(join times divided_by remove), do: :output
+
+  defp property_consumer([filter | rest], purpose, custom) do
+    if custom_only?(filter, custom), do: :value, else: property_consumer(rest, purpose, custom)
+  end
+
+  # A host-only filter can consume the list directly. Check its exported
+  # arities without calling application code or interning template input.
+  @names MapSet.new(Map.keys(@filters), &elem(&1, 0))
+  defp custom_only?(filter, module) when is_atom(module) and module != nil do
+    unless MapSet.member?(@names, filter.function) do
+      name = String.to_existing_atom(filter.function)
+      arity = 1 + length(filter.positional_arguments) + min(map_size(filter.named_arguments), 1)
+      function_exported?(module, name, arity) or function_exported?(module, name, arity + 1)
+    end
+  rescue
+    ArgumentError -> false
+  end
+
+  defp custom_only?(_, _), do: false
+
   # Resolve fixed-arity MG calls at compile time. Property filters and optional
   # arities still need the caller’s options.
   for {{name, arity}, fun} <- @filters,
@@ -71,9 +117,8 @@ defmodule Solid.MGFilter do
     fun = Map.get(@filters, {name, arity})
 
     cond do
-      # For typed assignments, a missing Access callback was a filter
-      # error. Keep Liquid's matcher path for output and new filters.
-      name in @properties and arity > 1 and (next != :value or is_nil(fun)) and
+      # Keep the matcher when the legacy list could not be consumed.
+      name in @properties and arity > 1 and next != :value and
           matched_structs?(input) ->
         :fallback
 

@@ -260,6 +260,24 @@ defmodule Solid.MGLegacyRenderTest do
     assert liquid(source, @data, opts) == "02:A"
   end
 
+  test "failed MG property filters leave the original list available to later filters" do
+    data = %{"rows" => [%Record{title: "A"}, %Record{title: "B"}]}
+    source = "{% assign q = rows | where: 'title', 'A' | escape_once %}{{ q | size }}"
+
+    assert render(source, data) == "2"
+
+    assert {:error,
+            [
+              %UndefinedFilterError{filter: "where"},
+              %UndefinedFilterError{filter: "escape_once"}
+            ], "2"} = render(source, data, strict_filters: true)
+
+    assert {:error, [%UndefinedFilterError{filter: "map"}], "2"} =
+             render("{{ rows | map: 'title' | size }}", data, strict_filters: true)
+
+    assert render("{{ rows | map: 'title' | join: ',' }}", data, strict_filters: true) == "A,B"
+  end
+
   test "a chain that formerly raised on final output keeps the Liquid fallback" do
     data = %{"rows" => [%{"k" => "x"}]}
     assert render("{{ rows | abs | append: 'k' }}", data, strict_filters: true) == "0k"
