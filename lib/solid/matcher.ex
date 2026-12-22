@@ -155,11 +155,15 @@ defmodule Solid.Matcher.Builtins do
   @doc false
   def builtin?(nil, _value), do: true
 
-  # A consolidated protocol can identify an implementation before the VM
-  # loads it. Check its marker before caching the choice for this render.
   def builtin?(impl, value) do
     impl == builtin(value) and
-      (:erlang.module_loaded(impl) or Code.ensure_loaded?(impl)) and
+      (function_exported?(impl, :__solid_builtin__, 0) or builtin_after_load?(impl))
+  end
+
+  # A consolidated protocol can name a module before the VM loads it.
+  # Recheck the marker even if another render just finished loading it.
+  defp builtin_after_load?(impl) do
+    (:erlang.module_loaded(impl) or Code.ensure_loaded?(impl)) and
       function_exported?(impl, :__solid_builtin__, 0)
   end
 
