@@ -19,6 +19,27 @@ defmodule Solid.MGLegacyRenderTest do
     end
   end
 
+  defmodule PrintableRecord do
+    defstruct [:title]
+
+    defimpl String.Chars do
+      def to_string(row), do: "[#{row.title}]"
+    end
+
+    defimpl Solid.Matcher do
+      def match(row, ["title"], _opts), do: {:ok, row.title}
+      def match(row, [], _opts), do: {:ok, row}
+      def match(_, _, _), do: {:error, :not_found}
+    end
+  end
+
+  defmodule RecordFilters do
+    def titles(rows, separator, _opts) do
+      send(self(), {:titles, rows})
+      Enum.map_join(rows, separator, & &1.title)
+    end
+  end
+
   defmodule HostMatcher do
     def match(%Record{}, ["apps"], _), do: nil
     def match(map, ["size"], _) when is_map(map), do: {:ok, map_size(map)}
@@ -343,6 +364,29 @@ defmodule Solid.MGLegacyRenderTest do
              render("{{ rows | map: 'title' | size }}", data, strict_filters: true)
 
     assert render("{{ rows | map: 'title' | join: ',' }}", data, strict_filters: true) == "A,B"
+  end
+
+  test "MG keeps printable structs on a failed property access" do
+    rows = [%PrintableRecord{title: "A"}, %PrintableRecord{title: "B"}]
+    source = "{{ rows | where: 'title', 'A' | join: '-' }}"
+
+    assert {:error, [%UndefinedFilterError{filter: "where"}], "[A]-[B]"} =
+             render(source, %{"rows" => rows}, strict_filters: true)
+
+    assert liquid(source, %{"rows" => rows}) == "[A]"
+  end
+
+  test "an application filter can consume the original struct list once" do
+    rows = [%Record{title: "A"}, %Record{title: "B"}]
+    page = Solid.parse!("{{ rows | where: 'title', 'A' | titles: '-' }}")
+    opts = [strict_filters: true, custom_filters: RecordFilters]
+
+    assert {:error, [%UndefinedFilterError{filter: "where"}], result} =
+             Solid.render(page, %{"rows" => rows}, opts)
+
+    assert IO.iodata_to_binary(result) == "A-B"
+    assert_received {:titles, ^rows}
+    refute_received {:titles, _}
   end
 
   test "a chain that formerly raised on final output keeps the Liquid fallback" do

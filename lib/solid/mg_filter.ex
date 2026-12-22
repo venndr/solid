@@ -92,7 +92,7 @@ defmodule Solid.MGFilter do
   # arities without calling application code or interning template input.
   @names MapSet.new(Map.keys(@filters), &elem(&1, 0))
   defp custom_only?(filter, module) when is_atom(module) and module != nil do
-    unless MapSet.member?(@names, filter.function) do
+    if not MapSet.member?(@names, filter.function) and Code.ensure_loaded?(module) do
       name = String.to_existing_atom(filter.function)
       arity = 1 + length(filter.positional_arguments) + min(map_size(filter.named_arguments), 1)
       function_exported?(module, name, arity) or function_exported?(module, name, arity + 1)
@@ -117,11 +117,6 @@ defmodule Solid.MGFilter do
     fun = Map.get(@filters, {name, arity})
 
     cond do
-      # Keep the matcher when the legacy list could not be consumed.
-      name in @properties and arity > 1 and next != :value and
-          matched_structs?(input) ->
-        :fallback
-
       is_nil(fun) ->
         missing(input, next)
 
@@ -137,11 +132,6 @@ defmodule Solid.MGFilter do
         invoke(fun, args, next)
     end
   end
-
-  defp matched_structs?([%_{} = item | _]),
-    do: Solid.Matcher.impl_for(item) not in [Solid.Matcher.Any, nil]
-
-  defp matched_structs?(_), do: false
 
   defp invoke(fun, [input | _] = args, next) do
     result = apply(fun, args)
