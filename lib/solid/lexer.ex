@@ -310,7 +310,7 @@ defmodule Solid.Lexer do
       <<".", digit, tail::binary>>
       when syntax != :liquid and (digit in ?0..?9 or digit == ?-) and
              elem(hd(acc), 0) in [:identifier, :close_square] ->
-        len = identifier_end(tail, 1)
+        len = field_length(tail, acc, syntax)
         field = binary_part(text, 1, len)
         rest = binary_part(text, len + 1, byte_size(text) - len - 1)
         dot = {:dot, build_loc(line, column)}
@@ -518,8 +518,12 @@ defmodule Solid.Lexer do
 
   # Only a digit after the dot makes it a float. Leave a range delimiter
   # or a field access for the surrounding expression.
+  defp number_end(<<".0", digit, rest::binary>>, len, syntax)
+       when syntax != :liquid and digit in ?0..?9,
+       do: {:mg_float, number_end_float(rest, len + 3, true)}
+
   defp number_end(<<".", digit, rest::binary>>, len, syntax) when digit in ?0..?9,
-    do: number_end_float(rest, len + 2, syntax != :liquid)
+    do: {:float, number_end_float(rest, len + 2, syntax != :liquid)}
 
   defp number_end(_text, len, _), do: {:integer, len}
 
@@ -535,7 +539,24 @@ defmodule Solid.Lexer do
        when e in [?e, ?E] and d in ?0..?9,
        do: number_end_float(rest, len + 2, false)
 
-  defp number_end_float(_text, len, _), do: {:float, len}
+  defp number_end_float(_text, len, _), do: len
+
+  # In an MG condition, "contains1.2e+3" looks like a field path until
+  # the parser splits off the operator. Keep the whole fractional token,
+  # including a possible + in the exponent, for that decision.
+  defp field_length(tail, [{:identifier, _, name}, previous | _], :tag)
+       when elem(previous, 0) in [:identifier, :string, :integer, :float, :close_square] do
+    len = identifier_end(tail, 1)
+    if numeric_operator?(name), do: max(len, number_end_float(tail, 1, true)), else: len
+  end
+
+  defp field_length(tail, _, _), do: identifier_end(tail, 1)
+
+  for op <- ["and", "or", "contains"] do
+    defp numeric_operator?(unquote(op) <> n), do: match?({_, ""}, Integer.parse(n))
+  end
+
+  defp numeric_operator?(_), do: false
 
   # MG fields consume an adjacent dash as part of the name. A filter
   # name or a quoted/bracketed value leaves it for whitespace control.
@@ -557,20 +578,15 @@ defmodule Solid.Lexer do
   defp field_end?(_, [{:pipe, _} | _], _), do: false
   defp field_end?("reversed", _, :for), do: false
 
-  # A compact comparison or conjunction can end with a numeric literal.
-  # Until the condition is parsed, e.g. "and2.5" looks like a field path.
-  for op <- ["and", "or", "contains"] do
-    defp field_end?(unquote(op) <> n, [previous | _], :tag)
-         when elem(previous, 0) in [:identifier, :string, :integer, :float, :close_square],
-         do: not integer?(n)
+  defp field_end?(name, [previous | _], :tag)
+       when elem(previous, 0) in [:identifier, :string, :integer, :float, :close_square],
+       do: not numeric_operator?(name)
 
-    defp field_end?(fraction, [{:dot, _}, {:identifier, _, unquote(op) <> n}, previous | _], :tag)
-         when elem(previous, 0) in [:identifier, :string, :integer, :float, :close_square],
-         do: not (integer?(n) and integer?(fraction))
-  end
+  defp field_end?(fraction, [{:dot, _}, {:identifier, _, name}, previous | _], :tag)
+       when elem(previous, 0) in [:identifier, :string, :integer, :float, :close_square],
+       do: not (numeric_operator?(name) and match?({_, ""}, Float.parse("0." <> fraction)))
 
   defp field_end?(_, _, _), do: true
-  defp integer?(s), do: match?({_, ""}, Integer.parse(s))
 
   # Assignment targets and MG loop sources are field paths. Keep the
   # original digits of each key, including paths such as 01.2.3.
@@ -592,8 +608,16 @@ defmodule Solid.Lexer do
   defp number_token(type, loc, text, syntax \\ :liquid)
   defp number_token(:identifier, loc, name, _), do: {:identifier, loc, name}
   defp number_token(:integer, loc, number, _), do: {:integer, loc, String.to_integer(number)}
-  defp number_token(:float, loc, number, :liquid), do: {:float, loc, to_float(number)}
-  defp number_token(:float, loc, number, _), do: {:float, loc, mg_float(number, to_float(number))}
+
+  # Most floats have the same value in both modes. Only a negative zero
+  # integer part or a leading fractional zero needs a second conversion.
+  defp number_token(:float, loc, "-0" <> _ = number, syntax) when syntax != :liquid,
+    do: number_token(:mg_float, loc, number, syntax)
+
+  defp number_token(:float, loc, number, _), do: {:float, loc, to_float(number)}
+
+  defp number_token(:mg_float, loc, number, _),
+    do: {:float, loc, mg_float(number, to_float(number))}
 
   # MG parsed each side of the dot as an integer before joining them.
   # Strip zeroes as bytes so long fractions never need a bignum conversion.

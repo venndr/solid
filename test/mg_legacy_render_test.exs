@@ -62,6 +62,10 @@ defmodule Solid.MGLegacyRenderTest do
     end
 
     assert {:error, _} = Solid.parse("{{ 1.1e2 }}", mg_syntax: false)
+
+    compact = "{% if xs contains1.05E+2 and0.05e-1 == 0.05 -%}y{% else %}n{% endif %}"
+    assert render(compact, %{"xs" => [150.0]}) == "n"
+    assert render("{% if xs contains1.05E+2-%} y{% endif %}", %{"xs" => [150.0]}) == "y"
   end
 
   test "literals in filter arguments, comparisons and case keys respect the render mode" do
