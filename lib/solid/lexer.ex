@@ -596,7 +596,7 @@ defmodule Solid.Lexer do
         do: {:identifier, identifier_end(tail, prefix)},
         else: number_end(tail, prefix, syntax)
 
-    <<number::binary-size(size), rest::binary>> = text
+    <<number::binary-size(^size), rest::binary>> = text
     token = number_token(type, build_loc(line, column), number, syntax)
     tokenize(rest, line, column + size, [token | acc], syntax)
   end
