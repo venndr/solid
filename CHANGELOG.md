@@ -1,3 +1,20 @@
+# v0.21.7-mg
+
+## MG compatibility
+
+* Select the last matching `when` in a `case` with single string or numeric
+  literal keys. Distinguish integer and float keys as in v0.19.
+* Restore v0.19 decimal literals and signed exponents. Preserve numeric
+  field paths such as `1.2.3` in loop sources.
+* Check the actual map key for `where: 'property'` on structs. When a
+  property lookup fails, keep the input collection for later filters and
+  report `Solid.UndefinedFilterError` in strict mode.
+* Preserve whitespace before `{%- endraw %}` and keep vertical tabs and
+  form feeds at trim markers. Liquid rendering keeps its own trim rules.
+
+Reparse persistently cached templates after upgrading to recover literal
+spellings and whitespace discarded by earlier parsers.
+
 # v0.21.6-mg
 
 ## MG compatibility
