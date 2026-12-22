@@ -346,41 +346,32 @@ defmodule Solid.RenderPlan do
   defp output_end("|" <> filter, source, value), do: output_filter(filter, source, value)
   defp output_end(_, _, _), do: nil
 
-  # Match exported filter names without copying or hashing them. Try the
-  # longest prefix first (e.g. escape_once before escape), then require a
-  # complete delimiter. Unknown names still go to the normal dispatcher.
-  @simple_names for {{name, arity}, _} <- @filters, arity in [1, 2], uniq: true, do: name
-  for name <- Enum.sort_by(@simple_names, &byte_size/1, :desc) do
-    unary = Map.get(@filters, {name, 1})
-    binary = Map.get(@filters, {name, 2})
-
-    defp filter_name(<<unquote(name), rest::binary>>),
-      do: {unquote(Macro.escape(unary)), unquote(Macro.escape(binary)), rest}
-  end
-
-  defp filter_name(_), do: nil
-
-  # Bound the amount of source scanned to locate each failed filter.
-  # Past this prefix, the full parser computes positions as it goes.
+  # Limit the prefix that would need to be scanned to locate a failed filter.
   defp output_filter(text, source, _) when byte_size(source) - byte_size(text) > 4096, do: nil
 
   defp output_filter(text, source, input) do
-    loc = {source, byte_size(source) - byte_size(text)}
+    filter_call(text, {source, byte_size(source) - byte_size(text)}, input)
+  end
 
-    case filter_name(text) do
-      {unary, _, "}}" <> tail} when not is_nil(unary) ->
-        {:out, {:call, unary, loc, input}, tail}
-
-      {unary, _, " }}" <> tail} when not is_nil(unary) ->
-        {:out, {:call, unary, loc, input}, tail}
-
-      {_, binary, ":" <> arg} when not is_nil(binary) ->
-        with {:out, value, tail} <- output(arg, :argument),
-             do: {:out, {:call, binary, loc, input, value}, tail}
-
-      _ ->
-        nil
+  # Match a built-in filter and its delimiter in one pass. This avoids
+  # slicing off the name and allocating an intermediate pair of arities.
+  for {{name, 1}, op} <- @filters, ending <- ["}}", " }}"] do
+    defp filter_call(<<unquote(name <> ending), tail::binary>>, loc, input) do
+      {:out, {:call, unquote(Macro.escape(op)), loc, input}, tail}
     end
+  end
+
+  for {{name, 2}, op} <- @filters do
+    defp filter_call(<<unquote(name <> ":"), arg::binary>>, loc, input) do
+      filter_argument(arg, unquote(Macro.escape(op)), loc, input)
+    end
+  end
+
+  defp filter_call(_, _, _), do: nil
+
+  defp filter_argument(arg, op, loc, input) do
+    with {:out, value, tail} <- output(arg, :argument),
+         do: {:out, {:call, op, loc, input, value}, tail}
   end
 
   defp identifier(text) do

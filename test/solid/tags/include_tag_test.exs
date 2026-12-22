@@ -299,6 +299,8 @@ defmodule Solid.Tags.IncludeTagTest do
           "{{item.a | upcase}}/{{ item.a-b | escape_once }}/{{ item.a-b | escape }}",
           "{{item.b? | default: '}}'}}/{{ item.a | append: '{{' }}",
           "{{item.a | upcase_extra}}/{{ item.a | escape_once_more }}",
+          "{{item.a|upcase-}} {{item.a-}} {{item.a|append:'!'}}",
+          "{{item.a | upcase   }}/{{item.a | append : '!' }}/{{item.a | upcase | size}}",
           "{{ item.a }}\n\n▲ {{ n | divided_by: zero }}\n{{ n | modulo: zero }}",
           "{{ n | divided_by: zero }}\n{{ 'not closed }}",
           "{{ item.contains }}",
@@ -319,6 +321,10 @@ defmodule Solid.Tags.IncludeTagTest do
         Solid.render_with_errors(page, data, [cache_module: Solid.Caching.NoCache] ++ opts)
 
       assert Solid.render_with_errors(page, data, opts) === reference, "#{tag} #{source}"
+
+      assert Solid.render(page, data, opts) ===
+               Solid.render(page, data, [cache_module: Solid.Caching.NoCache] ++ opts),
+             "MG #{tag} #{source}"
     end
   end
 
