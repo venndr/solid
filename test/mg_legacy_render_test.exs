@@ -118,6 +118,45 @@ defmodule Solid.MGLegacyRenderTest do
     assert liquid(source) == "ad"
   end
 
+  test "MG keeps only the last branch for each literal when key" do
+    source =
+      ~s({% case a %}{% when 'A' %}one{% when 'B' %}x{% when "A" %}two{% else %}e{% endcase %})
+
+    assert render(source) == "two"
+    assert render(source, %{"a" => "B"}) == "x"
+    assert render(source, %{"a" => "C"}) == "e"
+    assert liquid(source) == "onetwo"
+
+    empty =
+      "{% case a %}{% when 'A' %}{% assign x = 'leaked' %}{% when 'A' %}{% else %}e{% endcase %}"
+
+    assert render(empty <> "{{ x }}") == ""
+    assert liquid(empty <> "{{ x }}") == "leaked"
+  end
+
+  test "MG uses exact numeric keys, even when two numbers compare equal in Liquid" do
+    source =
+      "{% case a %}{% when 1 %}i{% when 1.0 %}f{% when 01 %}I{% when '1' %}s{% endcase %}"
+
+    assert render(source, %{"a" => 1}) == "I"
+    assert render(source, %{"a" => 1.0}) == "f"
+    assert render(source, %{"a" => "1"}) == "s"
+    assert liquid(source, %{"a" => 1}) == "ifI"
+  end
+
+  test "a case with newer when syntax retains all matches and lookup errors" do
+    for alternatives <- ["'A', 'A'", "'A' or 'A'", "a, 'A'"] do
+      source = "{% case a %}{% when #{alternatives} %}x{% when 'A' %}y{% endcase %}"
+      assert render(source) == "xxy"
+      assert liquid(source) == "xxy"
+    end
+
+    source = "{% case a %}{% when 'A' %}x{% when missing %}m{% when 'A' %}y{% endcase %}"
+
+    assert {:error, [%Solid.UndefinedVariableError{}], "xy"} =
+             render(source, @data, strict_variables: true)
+  end
+
   test "compact tag names and branch delimiters work in their respective blocks" do
     opts = [file_system: {Files, %{"q" => "Q"}}]
     data = Map.put(@data, "tpl", "q")

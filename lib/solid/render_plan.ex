@@ -517,9 +517,8 @@ defmodule Solid.RenderPlan do
 
   defp entry(tag), do: tag
 
-  # Unique string cases can be selected in one map lookup. A duplicate
-  # must render every matching body, and numeric comparisons use loose
-  # equality, so leave those and dynamic alternatives to the tag.
+  # Both modes can select unique string cases in one map lookup. Leave
+  # duplicate keys and numeric comparisons to the tag's mode-specific rules.
   defp choices([], choices), do: {choices, []}
   defp choices([{:else, body}], choices), do: {choices, body}
   defp choices([{[], _} | rest], choices), do: choices(rest, choices)

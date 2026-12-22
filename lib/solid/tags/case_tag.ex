@@ -112,8 +112,25 @@ defmodule Solid.Tags.CaseTag do
   defimpl Solid.Renderable do
     def render(tag, context, options) do
       {:ok, value, context} = Solid.Argument.get(tag.argument, context, [], options)
-      eval_cases(tag.cases, value, true, [], context, options)
+
+      with :mg <- context.render_mode,
+           body when is_list(body) <- literal_body(tag.cases, value, nil) do
+        {body, context}
+      else
+        _ -> eval_cases(tag.cases, value, true, [], context, options)
+      end
     end
+
+    # MG stored each single string or number in a map. Keep the last exact
+    # match without building the map again. Newer forms need the full evaluator.
+    defp literal_body([{[%Solid.Literal{value: key}], body} | rest], value, selected)
+         when is_binary(key) or is_number(key) do
+      literal_body(rest, value, if(key === value, do: body, else: selected))
+    end
+
+    defp literal_body([{:else, body}], _, selected), do: selected || body
+    defp literal_body([], _, selected), do: selected || []
+    defp literal_body(_, _, _), do: :unsupported
 
     defp eval_cases([], _value, _render_else?, acc, context, _options) do
       {:lists.reverse(acc), context}
