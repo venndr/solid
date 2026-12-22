@@ -120,6 +120,7 @@ defmodule Solid.RenderPlan do
   defp options([], partials), do: partials
   defp options([{:scopes, _} | _], _), do: :fallback
   defp options([{:parser, _} | rest], _), do: options(rest, :external)
+  defp options([{:mg_syntax, flag} | rest], _) when flag != true, do: options(rest, :external)
 
   defp options([{:custom_filters, filters} | rest], partials) do
     if standard_filters?(filters), do: options(rest, partials), else: :fallback

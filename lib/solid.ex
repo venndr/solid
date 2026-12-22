@@ -176,7 +176,9 @@ defmodule Solid do
 
   - `parser` - A custom MG parser, usually built with `Solid.Parser.Base`.
   - `tags` - Override tags allowed during compilation. See `Solid.Tag.default_tags/0` for more information on the default set of tags
-  - `filters_in_conditional_tags` - If `true`, enables filters inside `if`, `elsif`, and `unless` conditions (e.g. `{% if items | size > 0 %}`). Enabled by default for MG compatibility. Set to `false` to use the upstream grammar. This diverges from the original Liquid specification which does not support filters in conditional tags.
+  - `mg_syntax` - Set to `false` for the upstream grammar. MG syntax is enabled by default.
+    Pass the same option when rendering or preparing partials to apply it to those templates.
+  - `filters_in_conditional_tags` - Enables filters inside `if`, `elsif`, and `unless` conditions (e.g. `{% if items | size > 0 %}`). Defaults to the value of `mg_syntax`.
 
   """
   @spec parse(binary, keyword) :: {:ok, Template.t()} | {:error, TemplateError.t()}

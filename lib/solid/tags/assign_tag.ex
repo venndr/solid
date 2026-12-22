@@ -14,9 +14,11 @@ defmodule Solid.Tags.AssignTag do
 
   @impl true
   def parse("assign", loc, context) do
-    with {:ok, tokens, context} <- Solid.Lexer.tokenize_tag_end(context),
+    mg = context.opts[:mg_syntax]
+
+    with {:ok, tokens, context} <- Solid.Lexer.tokenize_tag_end(context, :assign),
          {:ok, argument, tokens} <- Argument.parse(tokens),
-         :ok <- validate_target(argument),
+         :ok <- validate_target(argument, mg),
          {:ok, tokens} <- expect_assignment(tokens),
          {:ok, object, [{:end, _}]} <- Solid.Object.parse(tokens) do
       {:ok, %__MODULE__{loc: loc, argument: argument, object: object}, context}
@@ -26,9 +28,11 @@ defmodule Solid.Tags.AssignTag do
     end
   end
 
-  # The target must be a variable name: not a literal (`123`, `'foo'`, `true`),
-  # not a range, and no name segment may end with `?`.
-  defp validate_target(%Variable{} = variable) do
+  # MG allows a trailing question mark. Both grammars require a variable
+  # as the assignment target, never a literal or a range.
+  defp validate_target(%Variable{}, true), do: :ok
+
+  defp validate_target(%Variable{} = variable, _) do
     segments =
       for %AccessLiteral{access_type: :dot, value: value} <- variable.accesses, do: value
 
@@ -39,7 +43,7 @@ defmodule Solid.Tags.AssignTag do
     end
   end
 
-  defp validate_target(%{loc: loc}),
+  defp validate_target(%{loc: loc}, _),
     do: {:error, "Expected a variable name", Map.from_struct(loc)}
 
   defp question_mark?(segment), do: is_binary(segment) and String.ends_with?(segment, "?")

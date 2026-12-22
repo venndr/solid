@@ -1,3 +1,16 @@
+# v0.21.4-mg
+
+## MG compatibility
+
+* Accept `reversed` anywhere among `for` options, including adjacent options.
+  Restore legacy loop bindings and treat a literal `limit: 0` as unlimited.
+* Accept numeric dot keys, assignment names such as `x?` and `1x`, compact
+  tag syntax and `contains` as either a variable or a comparison operator.
+* Allow unfinished markup inside MG comments while preserving balanced
+  nested comments and raw blocks.
+* Pass `mg_syntax: false` to use the upstream grammar for templates and
+  partials. Cached partials are kept separate for each grammar.
+
 # v0.21.3-mg
 
 ## Performance

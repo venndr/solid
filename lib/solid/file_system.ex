@@ -72,9 +72,11 @@ defmodule Solid.FileSystem do
   def grammar(opts) do
     parser = opts[:parser] || Solid.Parser
     tags = opts[:tags] || Solid.Tag.default_tags()
-    conditionals = Keyword.get(opts, :filters_in_conditional_tags, true)
+    mg = Keyword.get(opts, :mg_syntax, true)
+    conditionals = Keyword.get(opts, :filters_in_conditional_tags, mg)
 
     cond do
+      mg != true -> {:liquid, parser, tags, conditionals}
       tags != Solid.Tag.default_tags() or conditionals != true -> {parser, tags, conditionals}
       parser != Solid.Parser -> parser
       true -> nil

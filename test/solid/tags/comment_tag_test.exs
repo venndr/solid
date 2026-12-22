@@ -46,7 +46,9 @@ defmodule Solid.Tags.CommentTagTest do
   end
 
   defp first_error(template) do
-    assert {:error, %Solid.TemplateError{errors: [error | _]}} = Solid.parse(template)
+    assert {:error, %Solid.TemplateError{errors: [error | _]}} =
+             Solid.parse(template, mg_syntax: false)
+
     error.reason
   end
 

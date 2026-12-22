@@ -189,6 +189,8 @@ defmodule Solid.Tag.For do
 
   defp offset(enumerable, _), do: enumerable
 
+  defp limit(enumerable, %{limit: 0}), do: enumerable
+
   defp limit(enumerable, %{limit: limit}) do
     Enum.slice(enumerable, 0..(limit - 1))
   end

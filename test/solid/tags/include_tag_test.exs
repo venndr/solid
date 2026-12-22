@@ -358,6 +358,27 @@ defmodule Solid.Tags.IncludeTagTest do
              )
   end
 
+  test "raw, prepared and cached partials respect the caller's MG syntax setting" do
+    files = %{"row" => "{{ a.0 }}"}
+    source = "{% include 'row' %}"
+    page = Solid.parse!(source)
+    data = %{"a" => %{"0" => "yes"}}
+
+    for templates <- [
+          files,
+          Solid.FileSystem.prepare(files),
+          Solid.FileSystem.prepare(files, mg_syntax: false)
+        ],
+        cache <- [[], [cache_module: Cache]] do
+      opts = [file_system: {Files, templates}] ++ cache
+      assert {:ok, output} = Solid.render(page, data, opts)
+      assert IO.iodata_to_binary(output) == "yes"
+
+      assert {:ok, [[]], [%Solid.TemplateError{}]} =
+               Solid.render_with_errors(page, data, [mg_syntax: false] ++ opts)
+    end
+  end
+
   test "prepared files use the same external cache keys and calls as raw sources" do
     source = "{% include 'item' %}"
     files = %{"item" => "{{ name }}"}

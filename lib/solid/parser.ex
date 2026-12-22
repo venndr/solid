@@ -29,8 +29,11 @@ defmodule Solid.Parser do
     parse_tree(text, mg_options(opts))
   end
 
+  defp mg_options([]), do: [mg_syntax: true, filters_in_conditional_tags: true]
+
   defp mg_options(opts) do
-    [mg_syntax: true] ++ Keyword.put_new(opts, :filters_in_conditional_tags, true)
+    opts = Keyword.put_new(opts, :mg_syntax, true)
+    Keyword.put_new(opts, :filters_in_conditional_tags, opts[:mg_syntax])
   end
 
   defp context(text, opts) do
@@ -474,8 +477,11 @@ defmodule Solid.Parser do
           {:error, reason, loc} when tag_name == "include" ->
             legacy_include(original, {:error, reason, loc, context})
 
+          {:error, reason, loc} when tag_name == "comment" ->
+            legacy_comment(original, {:error, reason, loc, context})
+
           {:error, reason, loc} ->
-            {:error, reason, loc, context}
+            legacy_prefix(tag_name, original, {:error, reason, loc, context})
 
           {:error, "Tag or Object not properly terminated" = reason, rest, loc} ->
             {:error, reason, %{line: line, column: column},
@@ -490,6 +496,47 @@ defmodule Solid.Parser do
 
       {:error, reason, rest, loc} ->
         {:error, reason, loc, %{original | rest: rest, line: loc[:line], column: loc[:column]}}
+    end
+  end
+
+  # MG did not require a space between the keyword and its argument.
+  # Retry only unknown names. A host tag or an exclusion must win, and
+  # the nested body still goes through the host's parser.
+  for {prefix, module} <- [
+        {"if", Solid.Tags.IfTag},
+        {"unless", Solid.Tags.IfTag},
+        {"for", Solid.Tags.ForTag},
+        {"assign", Solid.Tags.AssignTag}
+      ] do
+    defp legacy_prefix(unquote(prefix) <> suffix = name, original, {_, _, _, context} = error)
+         when suffix != "" do
+      with true <- original.opts[:mg_syntax],
+           false <- Map.has_key?(original.tags || Tag.default_tags(), name),
+           true <- Tag.enabled?(unquote(prefix), unquote(module), original),
+           loc = %Loc{line: original.line, column: original.column},
+           start = byte_size(original.rest) - byte_size(context.rest) - byte_size(suffix),
+           {:ok, tag, next} <- unquote(module).parse(unquote(prefix), loc, skip(original, start)) do
+        {:ok, [tag], next}
+      else
+        _ -> error
+      end
+    end
+  end
+
+  defp legacy_prefix(_, _, error), do: error
+
+  # Prefer balanced comments and raw blocks. If a broken delimiter
+  # swallowed endcomment, MG treats the comment body as opaque text.
+  defp legacy_comment(context, error) do
+    with true <- context.opts[:mg_syntax],
+         true <- Tag.enabled?("comment", Solid.Tags.CommentTag, context),
+         {:ok, _, rest, _, _, _} <- Solid.Parser.Legacy.comment(context.rest) do
+      loc = %Loc{line: context.line, column: context.column}
+
+      {:ok, [%Solid.Tags.CommentTag{loc: loc}],
+       skip(context, byte_size(context.rest) - byte_size(rest))}
+    else
+      _ -> error
     end
   end
 

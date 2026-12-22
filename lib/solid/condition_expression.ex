@@ -6,7 +6,7 @@ defmodule Solid.ConditionExpression do
   @spec parse(Lexer.tokens(), keyword) :: {:ok, condition} | {:error, reason :: term, Lexer.loc()}
   def parse(tokens, opts \\ []) do
     with {:ok, first_argument, first_filters, rest} <- parse_argument(tokens, opts) do
-      case rest do
+      case operator(rest, opts) do
         [{:end, _}] ->
           {:ok,
            %Solid.UnaryCondition{
@@ -63,6 +63,37 @@ defmodule Solid.ConditionExpression do
         _ ->
           {:error, "Expected Condition", Solid.Parser.meta_head(rest)}
       end
+    end
+  end
+
+  # In MG, "contains" is a name until a left operand has been parsed.
+  # The right operand may touch the operator, as in 'a'containsb.
+  defp operator([{:identifier, loc, "contains" <> suffix} | rest] = tokens, opts) do
+    if opts[:mg_syntax] do
+      right = %{loc | column: loc.column + byte_size("contains")}
+      [{:comparison, loc, :contains} | operand(suffix, right, rest)]
+    else
+      tokens
+    end
+  end
+
+  defp operator(tokens, _opts), do: tokens
+
+  defp operand("", _, rest), do: rest
+
+  # Before the operator is separated, contains1.5 looks like a field
+  # access, whereas containsb.0 really is a field access on b.
+  defp operand(name, loc, [{:dot, _}, {:identifier, _, fraction} | rest] = tokens) do
+    case Float.parse(name <> "." <> fraction) do
+      {value, ""} -> [{:float, loc, value} | rest]
+      _ -> [{:identifier, loc, name} | tokens]
+    end
+  end
+
+  defp operand(name, loc, rest) do
+    case Integer.parse(name) do
+      {value, ""} -> [{:integer, loc, value} | rest]
+      _ -> [{:identifier, loc, name} | rest]
     end
   end
 

@@ -75,9 +75,9 @@ defmodule Solid.GoldenLiquid do
   end
 
   defp render(test) do
-    opts = [file_system: {FileSystem, test["templates"] || %{}}]
+    opts = [mg_syntax: false, file_system: {FileSystem, test["templates"] || %{}}]
 
-    with {:ok, template} <- Solid.parse(test["template"]) do
+    with {:ok, template} <- Solid.parse(test["template"], opts) do
       case Solid.render_with_errors(template, test["data"] || %{}, opts) do
         {:ok, output, []} -> {:ok, IO.iodata_to_binary(output)}
         {:ok, output, errors} -> {:ok_with_errors, IO.iodata_to_binary(output), errors}

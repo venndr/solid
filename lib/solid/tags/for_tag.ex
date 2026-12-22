@@ -33,13 +33,13 @@ defmodule Solid.Tags.ForTag do
 
   @impl true
   def parse("for", loc, context) do
-    with {:ok, tokens, context} <- Solid.Lexer.tokenize_tag_end(context),
-         {:ok, variable, tokens} <- Variable.parse_name(tokens),
-         {:ok, tokens} <- consume_in(tokens),
+    mg = context.opts[:mg_syntax]
+
+    with {:ok, tokens, context} <- Solid.Lexer.tokenize_tag_end(context, :for),
+         {:ok, variable, tokens} <- binding(tokens, mg),
+         {:ok, tokens} <- consume_in(tokens, mg),
          {:ok, enumerable, tokens} <- Argument.parse(tokens),
-         {:ok, reversed, tokens} <- parse_reversed(tokens),
-         {:ok, parameters, tokens} <- parse_parameters(tokens),
-         {:end, [{:end, _}]} <- {:end, tokens},
+         {:ok, reversed, parameters} <- parse_parameters(tokens, mg, false, %{}),
          {:ok, body, tag_name, _tokens, context} <-
            Parser.parse_until(context, ~w(else endfor), "Expected endfor"),
          {:ok, else_body, context} <- parse_else_body(tag_name, context) do
@@ -54,9 +54,6 @@ defmodule Solid.Tags.ForTag do
       }
 
       {:ok, remove_blank_text_if_blank(tag), context}
-    else
-      {:end, tokens} -> {:error, "Unexpected token", Parser.meta_head(tokens)}
-      error -> error
     end
   end
 
@@ -88,31 +85,59 @@ defmodule Solid.Tags.ForTag do
     end
   end
 
-  defp consume_in(tokens) do
-    case tokens do
-      [{:identifier, _meta, "in"} | tokens] -> {:ok, tokens}
-      _ -> {:error, "Expected 'in'", Parser.meta_head(tokens)}
+  # Older MG parsers accepted a field path or a literal as the loop
+  # binding. Store it as a name so the body uses the usual loop scope.
+  defp binding([{:identifier, loc, _}, {type, _} | _] = tokens, true)
+       when type in [:dot, :open_square] do
+    with {:ok, %Variable{original_name: name}, rest} <- Variable.parse(tokens) do
+      Variable.parse_name([{:identifier, loc, name} | rest])
+    else
+      _ -> {:error, "Variable name expected", loc}
     end
   end
 
-  defp parse_reversed(tokens) do
-    case tokens do
-      [{:identifier, _meta, "reversed"} | tokens] -> {:ok, true, tokens}
-      _ -> {:ok, false, tokens}
-    end
+  defp binding([{:string, loc, name, _} | tokens], true),
+    do: Variable.parse_name([{:identifier, loc, name} | tokens])
+
+  defp binding([{type, loc, n} | tokens], true) when type in [:float, :integer],
+    do: Variable.parse_name([{:identifier, loc, to_string(n)} | tokens])
+
+  defp binding(tokens, _), do: Variable.parse_name(tokens)
+
+  defp consume_in([{:identifier, _, "in"} | tokens], _), do: {:ok, tokens}
+
+  defp consume_in([{:identifier, loc, "in" <> name} | tokens], true),
+    do: {:ok, [{:identifier, %{loc | column: loc.column + 2}, name} | tokens]}
+
+  defp consume_in(tokens, _), do: {:error, "Expected 'in'", Parser.meta_head(tokens)}
+
+  # Liquid requires a single leading reversed. MG accepted it anywhere
+  # among the options, including next to a number or another option.
+  defp parse_parameters([{:identifier, _, "reversed"} | rest], mg, reversed, acc)
+       when mg == true or (not reversed and map_size(acc) == 0),
+       do: parse_parameters(rest, mg, true, acc)
+
+  defp parse_parameters([{:identifier, loc, "reversed" <> name} | rest], true, _, acc) do
+    option = {:identifier, %{loc | column: loc.column + byte_size("reversed")}, name}
+    parse_parameters([option | rest], true, true, acc)
   end
 
-  defp parse_parameters(tokens, acc \\ %{}) do
+  defp parse_parameters(tokens, mg, reversed, acc) do
     tokens
     |> drop_comma
     |> case do
-      [{:end, _}] = tokens ->
-        {:ok, acc, tokens}
+      [{:end, _}] ->
+        {:ok, reversed, acc}
 
       [{:identifier, _, param}, {:colon, _} | tokens] when param in ~w(limit offset) ->
         case Argument.parse(tokens) do
           {:ok, argument, tokens} ->
-            parse_parameters(tokens, Map.put(acc, String.to_existing_atom(param), argument))
+            parse_parameters(
+              tokens,
+              mg,
+              reversed,
+              Map.put(acc, String.to_existing_atom(param), argument)
+            )
 
           _ ->
             {:error, "Invalid parameter for #{param}", Parser.meta_head(tokens)}
@@ -378,6 +403,15 @@ defmodule Solid.Tags.ForTag do
     end
 
     defp continue?(_), do: false
+
+    # MG sliced through index -1 for a literal zero, keeping every item.
+    # A variable limit and Liquid's render_with_errors keep their own rules.
+    defp limit(
+           %{parameters: %{limit: %Solid.Literal{value: 0}}},
+           %{render_mode: :mg} = context,
+           _
+         ),
+         do: {:ok, nil, context}
 
     defp limit(tag, context, options) do
       if argument = tag.parameters[:limit] do

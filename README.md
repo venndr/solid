@@ -17,7 +17,7 @@ Pin the MG release in your project's `mix.exs`.
 
 ```elixir
 defp deps do
-  [{:solid, github: "venndr/solid", tag: "v0.21.3-mg"}]
+  [{:solid, github: "venndr/solid", tag: "v0.21.4-mg"}]
 end
 ```
 
@@ -26,6 +26,7 @@ end
 - `Solid.render/3` returns `{:ok, output}` or `{:error, errors, partial_output}`. `Solid.render!/3` raises `Solid.RenderError` on errors. These functions retain MG's counter initialization, conditional evaluation and strict-variable handling. Use `IO.chardata_to_string(output)` to flatten output that may contain Unicode code points from a legacy `raw` block.
 - `Solid.render_with_errors/3` provides upstream diagnostics and Liquid counter semantics. It returns `{:ok, iodata, errors}` for permissive rendering and `{:error, errors, partial_iodata}` on strict failures.
 - `Solid.parse/2` accepts existing parser modules and the upstream `:tags` option. Filters in conditionals are enabled by default for MG. Pass `filters_in_conditional_tags: false` to disable them, including when rendering partials.
+- For the upstream grammar, pass `mg_syntax: false` to `Solid.parse/2` and use the same setting when preparing or rendering partials. Pair it with `Solid.render_with_errors/3` for upstream rendering behavior.
 - `Solid.Parser.parse/1` still returns a six-element NimbleParsec result. Use `Solid.Parser.parse_tree/2` for the upstream syntax tree. Treat the fields of `Solid.Template` as internal. Rebuild persistent caches when upgrading.
 - Existing file systems can return source strings and raise on missing templates. Solid also accepts `{:ok, source}` and `{:error, exception}` callbacks.
 - With a custom filter module, Solid tries the function with the render options appended, then the ordinary arity. The function can read per-request options without storing them globally.
@@ -33,6 +34,8 @@ end
 MG rendering uses the v0.19 filter rules for text, collections, arithmetic and dates. For example, `{{ "x=" | split: "=" | size }}` returns `2`. A failed filter passes its input to the rest of the chain. With `strict_filters: true`, Solid also returns an error for an undefined filter. Diagnostics stay off the page.
 
 MG orders every string above every number, so `"5" > 1000` is true. Integer ranges in `for` loops include both endpoints and count down when the first is larger. For example, `{% for i in (5..1) %}{{ i }}{% endfor %}` renders `54321`.
+
+MG accepts `reversed` before or after `limit` and `offset` in a `for` loop. A literal `limit: 0` keeps every item after the offset. Numeric dot access such as `a.0` reads the string key `"0"`. Use `a[0]` for the first item of a list.
 
 Use `Solid.render_with_errors/3` for upstream filter behavior, including Decimal arithmetic. Review any application-level dependency overrides when updating to Decimal 3.
 

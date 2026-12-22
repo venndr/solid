@@ -37,12 +37,17 @@ defmodule Solid.Lexer do
 
   @compile {:inline, drop_trim_marker: 2, build_loc: 2, object_end: 3, tag_end: 3}
 
+  # Assignment targets and loop sources allow numeric prefixes in MG.
+  # Keep the original bytes until their role is known.
+  defp syntax(context, role), do: if(context.opts[:mg_syntax], do: role, else: :liquid)
+
   @doc "Tokenize the input text inside an object"
   @spec tokenize_object(ParserContext.t()) ::
           {:ok, tokens, ParserContext.t()}
           | {:error, reason :: binary, rest :: binary, loc}
   def tokenize_object(%ParserContext{rest: text, line: line, column: column} = context) do
-    with {:ok, tokens, text, line, column} <- tokenize_object(text, line, column) do
+    with {:ok, tokens, text, line, column} <-
+           tokenize_object(text, line, column, syntax(context, :object)) do
       {:ok, tokens, %{context | rest: text, line: line, column: column}}
     end
   end
@@ -50,11 +55,13 @@ defmodule Solid.Lexer do
   @doc false
   @spec tokenize_object(binary, line, column) ::
           {:ok, tokens, binary, line, column} | {:error, binary, binary, loc}
-  def tokenize_object("{{" <> text, line, column) do
+  def tokenize_object(text, line, column), do: tokenize_object(text, line, column, :liquid)
+
+  defp tokenize_object("{{" <> text, line, column, syntax) do
     # The actual whitespace control is handled elsewhere
     {text, column} = drop_trim_marker(text, column + 2)
 
-    with {:ok, acc, text, line, column} <- tokenize(text, line, column, []),
+    with {:ok, acc, text, line, column} <- tokenize(text, line, column, [], syntax),
          {:ok, text, line, column} <- object_end(text, line, column) do
       {:ok, acc, text, line, column}
     end
@@ -126,9 +133,9 @@ defmodule Solid.Lexer do
   defp do_tokenize_tag_start(_, _), do: {:error, :not_found}
 
   @doc "Tokenize the rest of the tag after the tag name"
-  @spec tokenize_tag_end(ParserContext.t()) ::
+  @spec tokenize_tag_end(ParserContext.t(), :tag | :assign | :for) ::
           {:ok, tokens, ParserContext.t()} | {:error, reason :: binary, rest :: binary, loc}
-  def tokenize_tag_end(context) do
+  def tokenize_tag_end(context, tag \\ :tag) do
     if context.mode == :liquid_tag do
       with {:ok, tokens, text, line, column} <-
              tokenize_for_liquid_tag(context.rest, context.line, context.column, []) do
@@ -136,7 +143,7 @@ defmodule Solid.Lexer do
       end
     else
       with {:ok, tokens, text, line, column} <-
-             tokenize(context.rest, context.line, context.column, []),
+             tokenize(context.rest, context.line, context.column, [], syntax(context, tag)),
            {:ok, text, line, column} <- tag_end(text, line, column) do
         {:ok, tokens, %{context | rest: text, line: line, column: column}}
       end
@@ -255,7 +262,7 @@ defmodule Solid.Lexer do
     ?= => :assignment
   }
 
-  defp tokenize(text, line, column, acc) do
+  defp tokenize(text, line, column, acc, syntax) do
     case text do
       # End of object or tag
       <<c, ?}, _::binary>> when c in [?}, ?%] ->
@@ -269,11 +276,11 @@ defmodule Solid.Lexer do
 
       # Whitespace
       <<c, rest::binary>> when c in @whitespace_bytes ->
-        tokenize(rest, line, column + 1, acc)
+        tokenize(rest, line, column + 1, acc, syntax)
 
       # Newline
       <<"\n", rest::binary>> ->
-        tokenize(rest, line + 1, 1, acc)
+        tokenize(rest, line + 1, 1, acc, syntax)
 
       # Comparison operators (two characters)
       <<operator::16, rest::binary>> when is_map_key(@comparison_operators, operator) ->
@@ -282,40 +289,45 @@ defmodule Solid.Lexer do
           | acc
         ]
 
-        tokenize(rest, line, column + 2, acc)
+        tokenize(rest, line, column + 2, acc, syntax)
+
+      # MG reads a.0 as the string key "0", not the list index [0].
+      # Keep the original digits (including leading zeroes) and leave
+      # both dots of a range delimiter for the range parser.
+      <<".", digit, tail::binary>>
+      when syntax != :liquid and (digit in ?0..?9 or digit == ?-) and
+             elem(hd(acc), 0) in [:identifier, :close_square] ->
+        len = identifier_end(tail, 1)
+        field = binary_part(text, 1, len)
+        rest = binary_part(text, len + 1, byte_size(text) - len - 1)
+        dot = {:dot, build_loc(line, column)}
+        key = {:identifier, build_loc(line, column + 1), field}
+        tokenize(rest, line, column + len + 1, [key, dot | acc], syntax)
 
       # Special single-character tokens
       <<special, rest::binary>> when is_map_key(@special_mapping, special) ->
         acc = [{Map.fetch!(@special_mapping, special), build_loc(line, column)} | acc]
-        tokenize(rest, line, column + 1, acc)
+        tokenize(rest, line, column + 1, acc, syntax)
 
       # Comparison operators (single character)
       <<operator, rest::binary>> when operator in ~c"<>" ->
         acc = [{:comparison, build_loc(line, column), comparison_operator(operator)} | acc]
-        tokenize(rest, line, column + 1, acc)
+        tokenize(rest, line, column + 1, acc, syntax)
 
       # Single or double quotes
       <<quote_char, _::binary>> when quote_char in [?', ?"] ->
         with {:string, string_value, quotes, rest, end_line, end_column} <-
                tokenize_string(text, line, column) do
           acc = [{:string, build_loc(line, column), string_value, quotes} | acc]
-          tokenize(rest, end_line, end_column, acc)
+          tokenize(rest, end_line, end_column, acc, syntax)
         end
 
       # Numbers
       <<"-", digit, after_digit::binary>> when digit in ?0..?9 ->
-        {type, len} = number_end(after_digit, 2)
-        number = binary_part(text, 0, len)
-        rest = binary_part(text, len, byte_size(text) - len)
-        acc = [number_token(type, build_loc(line, column), number) | acc]
-        tokenize(rest, line, column + len, acc)
+        tokenize_number(text, after_digit, 2, line, column, acc, syntax)
 
       <<digit, after_digit::binary>> when digit in ?0..?9 ->
-        {type, len} = number_end(after_digit, 1)
-        number = binary_part(text, 0, len)
-        rest = binary_part(text, len, byte_size(text) - len)
-        acc = [number_token(type, build_loc(line, column), number) | acc]
-        tokenize(rest, line, column + len, acc)
+        tokenize_number(text, after_digit, 1, line, column, acc, syntax)
 
       # Identifiers (special case for contains)
       <<letter, tail::binary>> when letter in ?a..?z or letter in ?A..?Z or letter == ?_ ->
@@ -325,11 +337,11 @@ defmodule Solid.Lexer do
 
         identifier_or_contains =
           case identifier do
-            "contains" -> {:comparison, build_loc(line, column), :contains}
+            "contains" when syntax == :liquid -> {:comparison, build_loc(line, column), :contains}
             _ -> {:identifier, build_loc(line, column), identifier}
           end
 
-        tokenize(rest, line, column + len, [identifier_or_contains | acc])
+        tokenize(rest, line, column + len, [identifier_or_contains | acc], syntax)
 
       # Empty string (end of input)
       "" ->
@@ -500,6 +512,33 @@ defmodule Solid.Lexer do
     do: number_end_float(rest, len + 1)
 
   defp number_end_float(_text, len), do: {:float, len}
+
+  # Scan the name suffix before converting the number. That preserves
+  # leading zeroes in names such as 01a without accepting a space in 1 a.
+  defp tokenize_number(text, tail, prefix, line, column, acc, syntax) do
+    {type, size} = number_end(tail, prefix)
+    rest = binary_part(text, size, byte_size(text) - size)
+
+    len =
+      if type == :integer and name_position?(syntax, acc),
+        do: identifier_end(rest, size),
+        else: size
+
+    loc = build_loc(line, column)
+
+    if len == size do
+      token = number_token(type, loc, binary_part(text, 0, size))
+      tokenize(rest, line, column + size, [token | acc], syntax)
+    else
+      token = {:identifier, loc, binary_part(text, 0, len)}
+      rest = binary_part(text, len, byte_size(text) - len)
+      tokenize(rest, line, column + len, [token | acc], syntax)
+    end
+  end
+
+  defp name_position?(:assign, []), do: true
+  defp name_position?(:for, [{:identifier, _, "in"} | _]), do: true
+  defp name_position?(_, _), do: false
 
   defp number_token(:integer, loc, number), do: {:integer, loc, String.to_integer(number)}
   defp number_token(:float, loc, number), do: {:float, loc, to_float(number)}
