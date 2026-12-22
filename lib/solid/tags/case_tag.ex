@@ -123,15 +123,22 @@ defmodule Solid.Tags.CaseTag do
 
     # MG stored each single string or number in a map. Keep the last exact
     # match without building the map again. Newer forms need the full evaluator.
-    defp literal_body([{[%Solid.Literal{value: key}], body} | rest], value, selected)
-         when is_binary(key) or is_number(key) or is_struct(key, Solid.Literal.Float) do
-      key = if is_struct(key, Solid.Literal.Float), do: key.mg, else: key
-      literal_body(rest, value, if(key === value, do: body, else: selected))
+    defp literal_body([{[%Solid.Literal{value: literal}], body} | rest], value, selected) do
+      case literal_key(literal) do
+        key when is_binary(key) or is_number(key) ->
+          literal_body(rest, value, if(key === value, do: body, else: selected))
+
+        _ ->
+          :unsupported
+      end
     end
 
     defp literal_body([{:else, body}], _, selected), do: selected || body
     defp literal_body([], _, selected), do: selected || []
     defp literal_body(_, _, _), do: :unsupported
+
+    defp literal_key(%Solid.Literal.Float{mg: key}), do: key
+    defp literal_key(key), do: key
 
     defp eval_cases([], _value, _render_else?, acc, context, _options) do
       {:lists.reverse(acc), context}
