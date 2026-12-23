@@ -1,3 +1,20 @@
+# v0.21.8-mg
+
+## Performance
+
+* Look up variables with a literal path directly in the MG scopes. Host
+  matchers are still asked about every scope, in the same order.
+* Work out the grammar and matchers once per render instead of once per
+  partial. Each tag still reads the file system.
+* Stop storing a copy of the default tags in every template. `tags` is `nil`
+  in a `Solid.Template` that uses them.
+* Join short strings without the spare buffer the VM adds, and build the
+  arguments of an include in one step.
+
+Storefront pages of an application with its own matchers and filters render
+6 to 15% faster than with v0.21.7-mg. `render_with_errors/3` takes about as
+long as before. Templates cached by v0.21.7-mg still work.
+
 # v0.21.7-mg
 
 ## MG compatibility

@@ -2,7 +2,7 @@ defmodule Solid.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/venndr/solid"
-  @version "0.21.7"
+  @version "0.21.8"
 
   def project do
     [

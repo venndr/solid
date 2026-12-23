@@ -17,7 +17,7 @@ Pin the MG release in your project's `mix.exs`.
 
 ```elixir
 defp deps do
-  [{:solid, github: "venndr/solid", tag: "v0.21.7-mg"}]
+  [{:solid, github: "venndr/solid", tag: "v0.21.8-mg"}]
 end
 ```
 
