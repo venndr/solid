@@ -77,19 +77,25 @@ defmodule Solid.Matcher.Builtins do
 
   @doc false
   def lookup(data, keys, opts) do
-    resolve(Solid.Matcher.impl_for(data) || default(data), data, keys, opts)
+    case Solid.Matcher.impl_for(data) do
+      nil -> default(data).match(data, keys, opts)
+      impl -> resolve(impl, data, keys, opts)
+    end
   end
+
+  # Most names already differ in length, which is cheaper to compare.
+  defguardp virtual(key)
+            when is_binary(key) and byte_size(key) in 4..5 and key in ["first", "last"]
 
   # A host matcher may delegate the rest of a path directly to the
   # protocol. Carry the mode through that call for virtual properties,
   # without changing the options for ordinary lookups or filters.
-  defp path_options([key, field], :mg, opts)
-       when key not in ["first", "last"] and field not in ["first", "last"], do: opts
+  defp path_options([key], :mg, opts) when not virtual(key), do: opts
 
-  defp path_options([key | _], :mg, opts) when key in ["first", "last"],
-    do: [{__MODULE__, :mg} | opts]
+  defp path_options([key, field], :mg, opts) when not virtual(key) and not virtual(field),
+    do: opts
 
-  defp path_options([_], :mg, opts), do: opts
+  defp path_options([key | _], :mg, opts) when virtual(key), do: [{__MODULE__, :mg} | opts]
   defp path_options([_ | keys], :mg, opts), do: path_options(keys, :mg, opts)
   defp path_options(_, _, opts), do: opts
 
@@ -146,7 +152,54 @@ defmodule Solid.Matcher.Builtins do
 
   @doc false
   def match_scope(impl, data, keys, opts),
-    do: impl.match(data, keys, path_options(keys, :mg, opts))
+    do: match_map(impl, data, keys, path_options(keys, :mg, opts))
+
+  # An implementation for maps always has this name, so the VM can link the
+  # call instead of looking up the function for every scope.
+  @compile {:no_warn_undefined, Solid.Matcher.Map}
+  @compile {:inline, match_map: 4, ask: 5}
+  # A scope holds only bindings, so the bundled matcher needs the name itself.
+  defp match_map(:builtin, data, [name | _] = keys, opts),
+    do: if(is_map_key(data, name), do: Solid.Matcher.Default.Map.match(data, keys, opts))
+
+  defp match_map(Solid.Matcher.Map, data, keys, opts),
+    do: Solid.Matcher.Map.match(data, keys, opts)
+
+  defp match_map(impl, data, keys, opts), do: impl.match(data, keys, opts)
+
+  # The struct a render starts from and its matcher, if that takes options.
+  @doc false
+  def struct_matcher(%struct{} = data) do
+    impl = Solid.Matcher.impl_for(data)
+    if not is_nil(impl) and accepts_options?(impl), do: {struct, impl}, else: :none
+  end
+
+  def struct_matcher(_), do: :none
+
+  # Find a value in the default MG scopes. A host's matcher is asked about every
+  # scope, even an empty one, until one returns a value other than nil.
+  @doc false
+  def find(context, struct, keys, opts) do
+    %{iteration_vars: loops, vars: vars, counter_vars: data, map_matcher: impl} = context
+    opts = path_options(keys, :mg, opts)
+
+    with nil <- find_in(loops, impl, struct, keys, opts),
+         nil <- find_in(vars, impl, struct, keys, opts),
+         do: find_in(data, impl, struct, keys, opts)
+  end
+
+  defp find_in(data, impl, struct, keys, opts) do
+    case ask(data, impl, struct, keys, opts) do
+      {:ok, value} -> value
+      _ -> nil
+    end
+  end
+
+  defp ask(data, impl, _, keys, opts) when is_map(data) and not is_struct(data),
+    do: match_map(impl, data, keys, opts)
+
+  defp ask(%struct{} = data, _, {struct, impl}, keys, opts), do: impl.match(data, keys, opts)
+  defp ask(data, _, _, keys, opts), do: lookup(data, keys, opts)
 
   @doc false
   @compile {:inline, builtin?: 1, builtin?: 2, builtin: 1}

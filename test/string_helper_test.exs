@@ -17,6 +17,13 @@ defmodule Solid.StringHelperTest do
     end
   end
 
+  test "concat returns the same text below and above its size limit" do
+    for a <- 0..70, b <- [0, 1, 32, 64, 65] do
+      {a, b} = {String.duplicate("a", a), String.duplicate("\xFF", b)}
+      assert StringHelper.concat(a, b) == a <> b
+    end
+  end
+
   test "case conversion respects word boundaries, spaces and every possible byte" do
     for offset <- 0..28, byte <- 0..255 do
       prefix = binary_part(String.duplicate("a-z 123", 4), 0, offset)

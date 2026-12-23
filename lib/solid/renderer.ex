@@ -275,6 +275,23 @@ defmodule Solid.Renderer do
             {:ok, value, updated} = Argument.render(arg, put_vars(context, vars), filters, opts)
             {value, updated.vars, updated}
 
+          %IfTag{} ->
+            {body, updated} =
+              Renderable.Solid.Tags.IfTag.render(entry, put_vars(context, vars), opts)
+
+            case body do
+              [] when context.render_mode == :mg ->
+                {"", updated.vars, updated}
+
+              # A planned branch may contain a single literal instead of a
+              # text struct. It still has the wrapping of a text node.
+              [text] when is_binary(text) ->
+                {[text(text, context.render_mode)], updated.vars, updated}
+
+              body ->
+                run(List.wrap(body), updated.vars, updated, nil, opts, [])
+            end
+
           {:include, name, argument, loc} ->
             args = include_args(argument, vars, context, binding)
 
@@ -394,16 +411,11 @@ defmodule Solid.Renderer do
 
   defp do_render(tag, context, options) when is_struct(tag) do
     case render_tag(tag, context, options) do
-      {[], updated} when tag.__struct__ == Solid.Tags.IfTag and context.render_mode == :mg ->
-        {"", updated}
-
       {[], _} = rendered ->
         rendered
 
-      # A planned branch may contain a single literal instead of a
-      # text struct. It still has the wrapping of a text node.
-      {[value], updated}
-      when is_binary(value) and tag.__struct__ in [Solid.Tags.IfTag, Solid.Tags.CaseTag, ForTag] ->
+      # As in a branch, a literal keeps the wrapping of a text node.
+      {[value], updated} when is_binary(value) and tag.__struct__ in [Solid.Tags.CaseTag, ForTag] ->
         {[text(value, context.render_mode)], updated}
 
       {[value], _} = rendered when is_binary(value) ->
@@ -424,7 +436,7 @@ defmodule Solid.Renderer do
 
   # The implementations for these built-in tags are known at compile time.
   @compile {:inline, render_tag: 3}
-  for tag <- [ForTag, RenderTag, IncludeTag, IfTag, AssignTag, CaptureTag] do
+  for tag <- [ForTag, RenderTag, IncludeTag, AssignTag, CaptureTag] do
     impl = Module.concat(Renderable, tag)
 
     defp render_tag(%unquote(tag){} = tag, context, options),
@@ -591,8 +603,17 @@ defmodule Solid.Renderer do
 
   @compile {:inline, fast_binary: 3}
   defp fast_binary({:default, _}, a, _) when is_binary(a) and a != "", do: a
-  defp fast_binary({:append, _}, a, b) when is_binary(a) and is_binary(b), do: a <> b
-  defp fast_binary({:prepend, _}, a, b) when is_binary(a) and is_binary(b), do: b <> a
+
+  # What concat/2 does for a long text, without the call
+  defp fast_binary({:append, _}, a, b) when is_binary(a) and byte_size(a) > 64 and is_binary(b),
+    do: a <> b
+
+  defp fast_binary({:append, _}, a, b) when is_binary(a) and is_binary(b),
+    do: Solid.StringHelper.concat(a, b)
+
+  defp fast_binary({:prepend, _}, a, b) when is_binary(a) and is_binary(b),
+    do: Solid.StringHelper.concat(b, a)
+
   defp fast_binary({:plus, _}, a, b) when is_integer(a) and is_integer(b), do: a + b
   defp fast_binary({:minus, _}, a, b) when is_integer(a) and is_integer(b), do: a - b
   defp fast_binary({:times, _}, a, b) when is_integer(a) and is_integer(b), do: a * b
@@ -701,9 +722,7 @@ defmodule Solid.Renderer do
   # Strict filters and overrides use the tree. A missing filter on the plan
   # therefore always passes its input through without recording an error.
   defp mg_filter(name, loc, [input | _] = args, context, next) do
-    name = Atom.to_string(name)
-
-    case Solid.MGFilter.call(name, args, context.matcher_options, next) do
+    case Solid.MGFilter.run(name, args, context.matcher_options, next) do
       {:ok, result} ->
         {result, context}
 
@@ -711,7 +730,7 @@ defmodule Solid.Renderer do
         {input, context}
 
       :fallback ->
-        case StandardFilter.apply(name, args, loc, context.matcher_options) do
+        case StandardFilter.apply(Atom.to_string(name), args, loc, context.matcher_options) do
           {:ok, result} ->
             {result, context}
 

@@ -31,6 +31,12 @@ defmodule Solid.FileSystemTest do
     end
   end
 
+  test "naming the default parser or tags does not change the grammar" do
+    for opts <- [[parser: Solid.Parser], [parser: nil], [tags: Solid.Tag.default_tags()]] do
+      assert Solid.FileSystem.grammar(opts) == Solid.FileSystem.grammar([])
+    end
+  end
+
   def test_custom_template_filename_patterns do
     file_system = LocalFileSystem.new("/some/path", "%s.html")
     assert "/some/path/mypartial.html" == LocalFileSystem.full_path("mypartial", file_system)

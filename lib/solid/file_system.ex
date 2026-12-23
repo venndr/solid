@@ -69,6 +69,9 @@ defmodule Solid.FileSystem do
   # Only the default grammar may use an inlined render plan. Reuse an
   # ordinary parsed template if the caller specified the same grammar.
   @doc false
+  def grammar(parser: parser) when is_atom(parser) and parser not in [nil, false, Solid.Parser],
+    do: parser
+
   def grammar(opts) do
     parser = opts[:parser] || Solid.Parser
     tags = opts[:tags] || Solid.Tag.default_tags()

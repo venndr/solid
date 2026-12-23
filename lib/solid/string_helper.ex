@@ -3,6 +3,15 @@ defmodule Solid.StringHelper do
 
   import Bitwise, only: [band: 2, bor: 2, bxor: 2, bsr: 2]
 
+  # The VM gives `a <> b` a growable buffer of at least 256 bytes. Only a long text
+  # needs it, for a loop that goes on extending it. Build other results directly.
+  def concat(a, b) when byte_size(a) <= 64 do
+    size = byte_size(a)
+    <<a::binary-size(size), b::binary>>
+  end
+
+  def concat(a, b), do: a <> b
+
   def grapheme_length(string) do
     if ascii?(string), do: byte_size(string), else: String.length(string)
   end

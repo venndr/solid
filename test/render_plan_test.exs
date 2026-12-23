@@ -24,6 +24,11 @@ defmodule Solid.MGRenderPlanTest do
     assert {:ok, [["A"], "HI!", ["B"]]} = Solid.render(old_template, data)
     assert Solid.render(template, data) === Solid.render(old_template, data)
 
+    # Until v0.21.7 every template held a copy of the default tags
+    old_template = %{template | tags: Solid.Tag.default_tags()}
+    start = &Solid.RenderPlan.start(&1, data, [], :mg)
+    assert start.(template) === start.(old_template)
+
     assert {output, %Solid.Context{}} =
              Solid.render(template.parsed_template, %Solid.Context{counter_vars: data}, [])
 

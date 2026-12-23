@@ -388,14 +388,39 @@ defmodule Solid.Tags.IncludeTagTest do
   test "prepared files use the same external cache keys and calls as raw sources" do
     source = "{% include 'item' %}"
     files = %{"item" => "{{ name }}"}
-    assert render(source, %{"name" => "one"}, files, cache_module: Cache) == "one"
-    assert_received {:get, key}
-    assert_received {:put, ^key}
 
-    prepared = Solid.FileSystem.prepare(files)
-    assert render(source, %{"name" => "two"}, prepared, cache_module: Cache) == "two"
-    assert_received {:get, ^key}
-    refute_received {:put, _}
+    # Strict filters load the partial for its tree instead of a plan
+    for opts <- [[cache_module: Cache], [cache_module: Cache, strict_filters: true]] do
+      assert render(source, %{"name" => "one"}, files, opts) == "one"
+      assert_received {:get, key}
+      assert_received {:put, ^key}
+
+      prepared = Solid.FileSystem.prepare(files)
+      assert render(source, %{"name" => "two"}, prepared, opts) == "two"
+      assert_received {:get, ^key}
+      refute_received {:put, _}
+      Process.delete({Cache, key})
+    end
+  end
+
+  test "a loop without a plan reads a partial for every row but parses its source once" do
+    page = Solid.parse!("{% for i in (1..3) %}{% include 'row' %}{% endfor %}")
+    :erlang.trace_pattern({Solid, :parse, 2}, true, [])
+
+    task =
+      Task.async(fn ->
+        receive do: (:start -> :ok)
+        opts = [file_system: {Files, %{"row" => "{{ i }}"}}, strict_filters: true]
+        text = page |> Solid.render!(%{}, opts) |> IO.iodata_to_binary()
+        {text, Process.info(self(), :messages)}
+      end)
+
+    :erlang.trace(task.pid, true, [:call])
+    send(task.pid, :start)
+    reads = List.duplicate({:read, "row"}, 3)
+    assert Task.await(task) == {"123", {:messages, reads}}
+    assert_receive {:trace, _, :call, {_, :parse, ["{{ i }}", _]}}
+    refute_receive {:trace, _, :call, {_, :parse, _}}
   end
 
   test "a repeated source reuses the key but respects every cache response" do

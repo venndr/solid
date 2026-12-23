@@ -82,17 +82,13 @@ defmodule Solid do
             plan: RenderPlan.t() | nil,
             plan_version: pos_integer(),
             parser: module() | nil,
-            tags: %{String.t() => module}
+            tags: %{String.t() => module} | nil
           }
 
+    # No tags means the default ones. A cached template then does not carry
+    # its own copy of that map, which every include would have to compare.
     @enforce_keys [:parsed_template]
-    defstruct [
-      :parsed_template,
-      :plan,
-      :parser,
-      plan_version: RenderPlan.version(),
-      tags: Solid.Tag.default_tags()
-    ]
+    defstruct [:parsed_template, :plan, :parser, :tags, plan_version: RenderPlan.version()]
 
     @doc false
     def new(entries), do: %__MODULE__{parsed_template: entries}
@@ -224,7 +220,9 @@ defmodule Solid do
   defp compile_template(text, opts, parser) do
     with {:ok, parse_tree} <- Parser.parse_template(text, opts) do
       tags = Keyword.get(opts, :tags, Solid.Tag.default_tags())
-      plan = if tags == Solid.Tag.default_tags(), do: RenderPlan.compile(parse_tree)
+      default? = tags == Solid.Tag.default_tags()
+      plan = if default?, do: RenderPlan.compile(parse_tree)
+      tags = if not default?, do: tags
 
       {:ok, %Template{parsed_template: parse_tree, plan: plan, tags: tags, parser: parser}}
     else

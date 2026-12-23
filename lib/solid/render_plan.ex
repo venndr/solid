@@ -5,6 +5,7 @@ defmodule Solid.RenderPlan do
   # reporting and filter overrides. Prepared entries resolve only syntax and
   # built-in filter arities. Their values always come from the current render.
   alias Solid.{AccessLiteral, AccessVariable, Literal, Object, StandardFilter, Text, Variable}
+  alias Solid.Matcher.Builtins
 
   alias Solid.Tags.{
     AssignTag,
@@ -48,7 +49,30 @@ defmodule Solid.RenderPlan do
 
   defguardp ordinary_map(value) when is_map(value) and not is_struct(value)
 
+  # What a render can reuse while its tags pass on the very same options: how to
+  # look up variables (nil for the general search) and what its partials share.
+  # Before the first partial, true means that all matchers are the bundled ones.
+  @type settings :: {keyword(), :none | {module(), module()} | nil, shared() | boolean()} | nil
+  @type shared :: %{
+          options: keyword(),
+          matcher: module(),
+          map_matcher: module() | nil,
+          struct: :none | nil,
+          builtin?: boolean(),
+          grammar: term(),
+          parser?: boolean()
+        }
+
   # Both a page and a repeated partial can resolve their render options once.
+  def start(template, data, %{options: opts, parser?: parser?} = shared, render_mode) do
+    if parser? or is_nil(Map.get(template, :parser)) do
+      %{matcher: matcher, map_matcher: map_matcher} = shared
+      start(template, data, matcher, map_matcher, opts, render_mode, shared)
+    else
+      start(template, data, opts, render_mode)
+    end
+  end
+
   def start(template, data, options, render_mode) do
     options =
       case Map.get(template, :parser) do
@@ -57,11 +81,10 @@ defmodule Solid.RenderPlan do
       end
 
     {matcher, options} = render_options(options)
-
-    start(template, data, matcher, options, render_mode)
+    start(template, data, matcher, map_matcher(matcher), options, render_mode, nil)
   end
 
-  @compile {:inline, render_options: 1, default_filters: 1}
+  @compile {:inline, render_options: 1, default_filters: 1, map_matcher: 1, settings: 5}
   # Resolve the caller's options once, including for any nested partials.
   defp render_options([]), do: {Solid.Matcher, default_filters([])}
   defp render_options([{:file_system, _}] = opts), do: {Solid.Matcher, default_filters(opts)}
@@ -78,40 +101,74 @@ defmodule Solid.RenderPlan do
     end
   end
 
+  defp map_matcher(Solid.Matcher), do: Builtins.map_matcher()
+  defp map_matcher(_), do: nil
+
+  # Partials with the same options and tags have the same grammar and matchers.
+  # Work these out for the first one, from the settings of the render it is in.
+  def share(options, struct, builtin?) do
+    matcher = Keyword.get(options, :matcher_module, Solid.Matcher)
+
+    %{
+      options: options,
+      matcher: matcher,
+      map_matcher: map_matcher(matcher),
+      struct: if(struct, do: :none),
+      builtin?: builtin?,
+      # The grammar of prepared files that need no cache or parser
+      grammar:
+        if(Keyword.get(options, :cache_module, Solid.Caching.NoCache) == Solid.Caching.NoCache,
+          do: Solid.FileSystem.grammar(options),
+          else: :none
+        ),
+      parser?: Keyword.has_key?(options, :parser)
+    }
+  end
+
   # Build a single context after choosing whether to use the plan.
   # Keep older templates that predate :tags or :plan on the original tree.
-  def start(%{plan: plan, tags: tags} = template, data, Solid.Matcher, opts, mode)
-      when is_list(plan) and ordinary_map(data) do
-    map_matcher = Solid.Matcher.Builtins.map_matcher()
-    {entries, state} = select(template, opts, map_matcher)
+  defp start(
+         %{plan: plan, tags: tags} = template,
+         data,
+         Solid.Matcher,
+         map_matcher,
+         opts,
+         mode,
+         shared
+       )
+       when is_list(plan) and ordinary_map(data) do
+    {entries, state, builtin?} = select(template, opts, map_matcher, shared)
 
     {entries,
      %Solid.Context{
        counter_vars: data,
-       tags: tags,
+       tags: tags || Solid.Tag.default_tags(),
        map_matcher: map_matcher,
        matcher_options: opts,
        render_mode: mode,
-       partials: state
+       partials: state,
+       # A plan with a file system loads its partials without these
+       settings: if(!state, do: settings(data, map_matcher, opts, mode, shared || builtin?))
      }}
   end
 
-  def start(template, data, matcher, opts, mode) do
-    tags = Map.get(template, :tags, Solid.Tag.default_tags())
-    map_matcher = if matcher == Solid.Matcher, do: Solid.Matcher.Builtins.map_matcher()
+  defp start(template, data, matcher, map_matcher, opts, mode, shared) do
+    tags = Map.get(template, :tags) || Solid.Tag.default_tags()
 
     context =
       case data do
         %Solid.Context{} ->
-          # A caller may have serialized its context before :map_matcher existed.
-          data = Map.put(data, :map_matcher, map_matcher)
+          # A caller may have serialized its context before these two existed.
+          data = data |> Map.put_new(:map_matcher, nil) |> Map.put_new(:settings, nil)
 
           %{
             data
             | matcher_module: matcher,
+              map_matcher: map_matcher,
               matcher_options: opts,
               tags: tags,
               partials: nil,
+              settings: settings(data.counter_vars, map_matcher, opts, mode, shared || false),
               render_mode: mode
           }
 
@@ -122,6 +179,7 @@ defmodule Solid.RenderPlan do
             matcher_module: matcher,
             map_matcher: map_matcher,
             matcher_options: opts,
+            settings: settings(data, map_matcher, opts, mode, shared || false),
             tags: tags
           }
       end
@@ -131,7 +189,7 @@ defmodule Solid.RenderPlan do
       when is_list(plan) and matcher == Solid.Matcher and
              ordinary_map(context.counter_vars) and ordinary_map(context.vars) and
              ordinary_map(context.iteration_vars) ->
-        {entries, state} = select(template, opts, map_matcher)
+        {entries, state, _} = select(template, opts, map_matcher, shared)
         {entries, %{context | partials: state}}
 
       _ ->
@@ -139,15 +197,29 @@ defmodule Solid.RenderPlan do
     end
   end
 
-  defp select(template, opts, map_matcher) do
-    with true <- template.tags == Solid.Tag.default_tags(),
-         true <- Solid.Matcher.Builtins.builtin_matchers?(map_matcher),
+  defp settings(_, _, opts, _, %{struct: struct} = shared), do: {opts, struct, shared}
+
+  defp settings(data, map_matcher, opts, mode, builtin?) do
+    struct =
+      if mode == :mg and map_matcher not in [nil, :fallback] and
+           Solid.Argument.default_search?(opts),
+         do: Builtins.struct_matcher(data)
+
+    {opts, struct, builtin?}
+  end
+
+  defp select(template, opts, map_matcher, shared) do
+    with true <- default_tags?(template.tags),
+         true <- (shared && shared.builtin?) || Builtins.builtin_matchers?(map_matcher),
          partials when partials != :fallback <- options(opts, nil) do
-      {current_plan(template), partials}
+      {current_plan(template), partials, true}
     else
-      _ -> {template.parsed_template, nil}
+      _ -> {template.parsed_template, nil, false}
     end
   end
+
+  # Templates cached by an earlier version hold a copy of the default tags.
+  def default_tags?(tags), do: is_nil(tags) or tags == Solid.Tag.default_tags()
 
   # Resolve the file system and cache once per render. Explicit NoCache
   # and non-default parser settings use the regular partial loader.

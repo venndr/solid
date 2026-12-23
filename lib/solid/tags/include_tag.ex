@@ -67,7 +67,7 @@ defmodule Solid.Tags.IncludeTag do
     {:ok, name, context} = Argument.get(tag.template, context, [], options)
 
     if is_binary(name) do
-      {args, context} = Partial.bindings(tag.arguments, context, options)
+      {args, context} = Partial.bindings(tag.arguments, context, options, base(context))
       {rows, context} = bindings(tag.binding, name, args, context, options)
 
       render_partial(name, rows, tag.loc, context, options)
@@ -75,6 +75,11 @@ defmodule Solid.Tags.IncludeTag do
       invalid_name(tag, context)
     end
   end
+
+  # A plan finds the parent by itself. A scope needs it, and adding it last
+  # would copy the map once more.
+  defp base(%{partials: {_, _, _}}), do: %{}
+  defp base(context), do: %{"parent" => context.counter_vars}
 
   defp invalid_name(_tag, %{render_mode: :mg} = context) do
     {[],

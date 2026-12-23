@@ -1,5 +1,6 @@
 defmodule Solid.Argument do
   alias Solid.{
+    AccessLiteral,
     Context,
     Filter,
     Lexer,
@@ -155,27 +156,30 @@ defmodule Solid.Argument do
   @spec render(t, Context.t(), [Filter.t()], Keyword.t(), :text | :echo) ::
           {:ok, iodata | byte, Context.t()}
   def render(arg, context, filters, opts \\ [], format \\ :text) do
-    {:ok, value, context} = get(arg, context, filters, opts)
+    case get(arg, context, filters, opts) do
+      {:ok, value, _} = text when is_binary(value) -> text
+      {:ok, value, context} -> {:ok, printed(value, arg, context, filters, format), context}
+    end
+  end
 
-    text =
-      if is_map(value) and not is_struct(value) and context.render_mode == :mg do
-        case {arg, filters} do
-          {%Variable{identifier: id, accesses: []}, []} ->
-            stringify_lookup!(value, {:get, id, []}, context)
+  @compile {:inline, printed: 5}
+  defp printed(value, arg, context, filters, format) do
+    if is_map(value) and not is_struct(value) and context.render_mode == :mg do
+      case {arg, filters} do
+        {%Variable{identifier: id, accesses: []}, []} ->
+          stringify_lookup!(value, {:get, id, []}, context)
 
-          {%Variable{identifier: id, accesses: [%Solid.AccessLiteral{value: key}]}, []} ->
-            stringify_lookup!(value, {:get, id, [key]}, context)
+        {%Variable{identifier: id, accesses: [%Solid.AccessLiteral{value: key}]}, []} ->
+          stringify_lookup!(value, {:get, id, [key]}, context)
 
-          _ ->
-            stringify!(value, if(liquid_syntax?(filters), do: :liquid, else: :mg))
-        end
-      else
-        if format == :echo,
-          do: echo!(value, nil, context),
-          else: stringify!(value, context.render_mode)
+        _ ->
+          stringify!(value, if(liquid_syntax?(filters), do: :liquid, else: :mg))
       end
-
-    {:ok, text, context}
+    else
+      if format == :echo,
+        do: echo!(value, nil, context),
+        else: stringify!(value, context.render_mode)
+    end
   end
 
   # MG inserts the result of echo directly into the iolist. Preserve valid
@@ -275,6 +279,8 @@ defmodule Solid.Argument do
   @spec get_operand(t, Context.t(), [Filter.t()], Keyword.t()) :: {:ok, term, Context.t()}
   def get_operand(arg, context, filters, opts \\ [])
 
+  def get_operand(%Variable{} = arg, context, [], opts), do: resolve(arg, context, opts)
+
   def get_operand(arg, %{render_mode: :mg} = context, filters, opts),
     do: do_fetch(arg, context, filters, opts, :value)
 
@@ -296,9 +302,11 @@ defmodule Solid.Argument do
   def get(arg, context, filters, opts) when is_list(arg),
     do: Solid.LegacyArgument.get(arg, context, filters, opts)
 
+  def get(%Variable{} = arg, context, [], opts), do: resolve(arg, context, opts)
+
   def get(arg, context, filters, opts) do
     case fetch(arg, context, filters, opts) do
-      {:ok, value, context} -> {:ok, value, context}
+      {:ok, _, _} = found -> found
       {:error, exception, context} -> {:ok, Exception.message(exception), context}
     end
   end
@@ -345,8 +353,47 @@ defmodule Solid.Argument do
     apply_filters(value, filters, context, opts, purpose)
   end
 
-  @compile {:inline, resolve: 3, mixed_arguments?: 1, filter_args: 4, do_get: 3}
-  defp resolve(arg, context, opts) do
+  @compile {:inline, mixed_arguments?: 1, filter_args: 4, do_get: 3, search: 3}
+
+  # The short way to look up variables searches the default scopes and has no
+  # way to report a missing variable.
+  @doc false
+  def default_search?([{key, _} | opts]) when key not in [:scopes, :strict_variables],
+    do: default_search?(opts)
+
+  def default_search?([{:strict_variables, strict} | opts]) when strict in [nil, false],
+    do: default_search?(opts)
+
+  def default_search?(opts), do: opts == []
+
+  # In MG a literal path can usually go straight to the scopes. The settings are
+  # for the very list of options a render started with, so check other lists.
+  # Never compare them by value: they can hold all of an application's files.
+  defp resolve(arg, %{settings: {own, struct, _}} = context, opts) when struct != nil do
+    with %Variable{identifier: id, accesses: accesses} when is_binary(id) <- arg,
+         path when is_list(path) <- path(accesses),
+         # A tag can still have changed the context since the render started
+         %{render_mode: :mg, matcher_module: Solid.Matcher, map_matcher: impl}
+         when impl not in [nil, :fallback] <- context,
+         true <- :erts_debug.same(own, opts) or default_search?(opts) do
+      {:ok, Solid.Matcher.Builtins.find(context, struct, [id | path], opts), context}
+    else
+      _ -> search(arg, context, opts)
+    end
+  end
+
+  defp resolve(arg, context, opts), do: search(arg, context, opts)
+
+  defp path([]), do: []
+  defp path([%AccessLiteral{value: key}]), do: [key]
+
+  defp path([%AccessLiteral{value: key} | rest]) do
+    with keys when is_list(keys) <- path(rest), do: [key | keys]
+  end
+
+  defp path(_), do: :dynamic
+
+  defp search(arg, context, opts) do
     case do_get(arg, context, opts) do
       {:ok, _, _} = resolved ->
         resolved
@@ -421,9 +468,9 @@ defmodule Solid.Argument do
           {StandardFilter.apply(filter.function, args, filter.loc, opts), context}
 
         true ->
-          next = Solid.MGFilter.consumer(filter.function, args, filters, purpose, opts)
+          mode = {:mg, filters, purpose}
 
-          case StandardFilter.apply(filter.function, args, filter.loc, opts, {:mg, next}) do
+          case StandardFilter.apply(filter.function, args, filter.loc, opts, mode) do
             :fallback ->
               {args, context} = liquid_input(args, context, literal)
               {StandardFilter.apply(filter.function, args, filter.loc, opts, :builtin), context}

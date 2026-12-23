@@ -91,7 +91,7 @@ defmodule Solid.Filter do
   "www.example.com/index.html"
   """
   @spec append(any, any) :: String.t()
-  def append(input, string), do: "#{input}#{string}"
+  def append(input, string), do: StringHelper.concat(to_string(input), to_string(string))
 
   @doc """
   Limits a number to a minimum value.
@@ -469,7 +469,7 @@ defmodule Solid.Filter do
   "www.example.com/index.html"
   """
   @spec prepend(any, any) :: String.t()
-  def prepend(input, string), do: "#{string}#{input}"
+  def prepend(input, string), do: StringHelper.concat(to_string(string), to_string(input))
 
   @doc """
   Removes every occurrence of the specified substring from a string.

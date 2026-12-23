@@ -226,6 +226,61 @@ defmodule Solid.RenderingTest do
              Solid.render_with_errors(Solid.parse!("{{ name | apply }}"), %{"name" => "abc"})
   end
 
+  test "a template that calls apply with too many arguments shows an error" do
+    template = Solid.parse!("a{{ 'x' | apply: 'a', 1, nothing, 'z' }}b")
+
+    assert {:ok, ["a", message, "b"], [%Solid.ArgumentError{}]} =
+             Solid.render_with_errors(template, %{})
+
+    assert message =~ "2nd argument: not a tuple"
+
+    template = Solid.parse!("a{{ 'x' | apply: 'a', 1, nothing, z: 1 }}b")
+    assert {:error, [%Solid.ArgumentError{}], text} = Solid.render(template, %{})
+    assert IO.iodata_to_binary(text) == "axb"
+  end
+
+  defmodule Files do
+    def read_template_file(name, files), do: Map.fetch!(files, name)
+  end
+
+  test "append and prepend join a text of any length in the right order" do
+    template = Solid.parse!("{{ text | append: '>' }}{{ text | prepend: '<' }}")
+
+    for size <- [0, 1, 64, 65, 300], opts <- [[], [strict_filters: true]] do
+      text = String.duplicate("a", size)
+      result = Solid.render!(template, %{"text" => text}, opts)
+      assert IO.iodata_to_binary(result) == "#{text}><#{text}"
+    end
+  end
+
+  defmodule OptionNames do
+    def names(_, opts), do: opts |> Keyword.keys() |> Enum.join(" ")
+  end
+
+  test "a page parsed with nil for its tags passes on the options of a tree render" do
+    opts = [file_system: {Files, %{"row" => "{{ 1 | names }}"}}, custom_filters: OptionNames]
+
+    for {tags, names} <- [
+          {[], "file_system custom_filters"},
+          {[tags: nil], "tags file_system custom_filters"}
+        ] do
+      template = Solid.parse!("{% include 'row' %}", tags)
+      assert template |> Solid.render!(%{}, opts) |> IO.iodata_to_binary() == names
+    end
+  end
+
+  test "errors inside partials are returned for every time they render" do
+    partials = "{% render 'row' %}{% include 'row' %}{% render 'set' %}{% include 'set' %}"
+    source = "{% for i in (1..2) %}#{partials}{% endfor %}"
+    set = "{% assign zero = 0 %}{{ 1 | modulo: zero }}"
+    opts = [file_system: {Files, %{"row" => "{{ 1 | modulo: 0 }}", "set" => set}}]
+
+    for opts <- [opts, [strict_filters: true] ++ opts] do
+      assert {:ok, _, errors} = Solid.render_with_errors(Solid.parse!(source), %{}, opts)
+      assert length(errors) == 8
+    end
+  end
+
   test "an undefined Access function inside a built-in filter stays a Liquid error" do
     template = Solid.parse!("{{ items | sum: 'price' | plus: 1 }}")
     data = %{"items" => [~D[2020-06-11]]}

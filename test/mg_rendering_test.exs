@@ -66,6 +66,19 @@ defmodule Solid.MGRenderingTest do
     assert IO.iodata_to_binary(exception.result) == "6|5|HELLO|abc\n"
   end
 
+  test "a plan finds every built-in filter and arity that the tree finds by name" do
+    data = %{"text" => "b a", "rows" => [%{"k" => 2}, %{"k" => 1}]}
+
+    for {name, _} <- Solid.Filter.__info__(:functions),
+        name not in [:__struct__, :apply],
+        input <- ~w(text rows 5 missing),
+        arguments <- ["", ": 'k'", ": 'k', 1", ": 1, 2, 3"],
+        opts <- [[], [strict_filters: true]] do
+      # The helper compares both
+      render("{{ #{input} | #{name}#{arguments} }}", data, opts)
+    end
+  end
+
   test "a raising application filter cannot put its exception message on a page" do
     page = Solid.parse!("{{ 'hello' | broken | upcase }}|{{ 5 | escape }}")
     opts = [custom_filters: Filters, strict_filters: true, marker: :called]

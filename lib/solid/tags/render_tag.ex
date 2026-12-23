@@ -132,7 +132,7 @@ defmodule Solid.Tags.RenderTag do
     end
 
     defp render_bindings({kind, {source, destination}}, template, context, options) do
-      {:ok, value, context} = Partial.binding(kind, source, context, options)
+      {:ok, value, context} = Partial.binding(kind, source, context, Partial.options(options))
 
       if kind == :for and is_list(value) do
         count = length(value)
@@ -155,7 +155,7 @@ defmodule Solid.Tags.RenderTag do
     end
 
     defp render_bindings(args, template, context, options) do
-      {vars, context} = Partial.bindings(args, context, options)
+      {vars, context} = Partial.bindings(args, context, Partial.options(options))
       render_one(vars, template, context, options)
     end
 

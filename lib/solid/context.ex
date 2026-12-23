@@ -12,6 +12,7 @@ defmodule Solid.Context do
             matcher_module: Solid.Matcher,
             map_matcher: nil,
             matcher_options: [],
+            settings: nil,
             tags: Solid.Tag.default_tags()
 
   @type t :: %__MODULE__{
@@ -26,6 +27,7 @@ defmodule Solid.Context do
           matcher_module: module,
           map_matcher: :builtin | :fallback | module | nil,
           matcher_options: keyword(),
+          settings: Solid.RenderPlan.settings(),
           tags: %{String.t() => module}
         }
   @type scope :: :counter_vars | :vars | :iteration_vars

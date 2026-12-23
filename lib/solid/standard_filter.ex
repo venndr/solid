@@ -38,16 +38,26 @@ defmodule Solid.StandardFilter do
     custom = opts[:custom_filters] || Application.get_env(:solid, :custom_filters, __MODULE__)
 
     case custom_filter(custom, filter, args, loc, opts, mode) do
-      :error when mode == :liquid -> apply_filter(__MODULE__, filter, args, loc, opts)
-      :error -> Solid.MGFilter.call(filter, args, opts, elem(mode, 1))
-      {:error, _} when mode != :liquid -> :error
-      result -> result
+      :error when mode == :liquid ->
+        apply_filter(__MODULE__, filter, args, loc, opts)
+
+      # Only a built-in needs to know what will consume its result. A template can
+      # name this function as a filter and pass any mode, which must be an error.
+      :error ->
+        next = Solid.MGFilter.consumer(filter, args, elem(mode, 1), elem(mode, 2), opts)
+        Solid.MGFilter.call(filter, args, opts, next)
+
+      {:error, _} when mode != :liquid ->
+        :error
+
+      result ->
+        result
     end
   end
 
   # The legacy empty literal is an atom. If a custom filter cannot operate
   # on that type, keep its existing Liquid behaviour with an empty string.
-  defp custom_filter(custom, filter, [:empty | _] = args, loc, opts, {:mg, _}) do
+  defp custom_filter(custom, filter, [:empty | _] = args, loc, opts, {:mg, _, _}) do
     apply_custom(custom, filter, args, loc, opts)
   rescue
     _ in [ArithmeticError, FunctionClauseError, Protocol.UndefinedError] ->
@@ -225,8 +235,7 @@ defmodule Solid.StandardFilter do
   "www.example.com/index.html"
   """
   @spec append(any, any) :: String.t()
-  def append(input, string) when is_binary(input) and is_binary(string), do: input <> string
-  def append(input, string), do: to_str(input) <> to_str(string)
+  def append(input, string), do: StringHelper.concat(to_str(input), to_str(string))
 
   @doc """
   Limits a number to a minimum value.
@@ -928,7 +937,7 @@ defmodule Solid.StandardFilter do
   "www.example.com/index.html"
   """
   @spec prepend(any, any) :: String.t()
-  def prepend(input, string), do: to_str(string) <> to_str(input)
+  def prepend(input, string), do: StringHelper.concat(to_str(string), to_str(input))
 
   @doc """
   Removes every occurrence of the specified substring from a string.

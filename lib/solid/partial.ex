@@ -11,7 +11,8 @@ defmodule Solid.Partial do
   # on each iteration. Nothing in this map outlives the render.
   @max_partials 32
 
-  # Always ask the file system, including for repeated or dynamic names.
+  # Always ask the file system, including for repeated or dynamic names. The
+  # result has the options to render it with, or what RenderPlan.share/3 made.
   def load(name, loc, context, options, mode \\ :reuse)
 
   def load(name, loc, %{partials: {module, instance, memo}} = context, options, mode) do
@@ -45,14 +46,48 @@ defmodule Solid.Partial do
   end
 
   def load(name, loc, context, options, _) do
-    options = Keyword.put(options, :tags, context.tags)
+    {shared, context} = share(context, options)
+    options = if shared, do: shared.options, else: Keyword.put(options, :tags, context.tags)
 
-    case load(name, context, options) do
-      {{:error, %Solid.TemplateError{}} = error, context} -> loaded(error, context, options)
-      {{:error, error}, context} -> missing(error, loc, context)
-      {result, context} -> loaded(result, context, options)
+    case fetch_template(name, context, options, shared) do
+      # Plain text needs no scope, only the maps a scope would be made from
+      {{:ok, %Solid.Template{parsed_template: [%Solid.Text{text: text}]}},
+       %{counter_vars: %{}, vars: %{}, iteration_vars: %{}} = context}
+      when is_binary(text) and text != "" ->
+        {:ok, text, context, options}
+
+      {{:ok, template}, context} ->
+        {:ok, template, context, shared || options}
+
+      {{:error, %Solid.TemplateError{}} = error, context} ->
+        loaded(error, context, options)
+
+      {{:error, error}, context} ->
+        missing(error, loc, context)
     end
   end
+
+  # The list of options in a result of load/5, to look up arguments with
+  def options(%{options: options}), do: options
+  def options(options), do: options
+
+  # A context made by the caller has no settings, and a tag may pass on other
+  # options than it got. Each partial then works everything out for itself.
+  defp share(%{settings: {own, struct, shared}, tags: tags} = context, options) do
+    cond do
+      not :erts_debug.same(own, options) ->
+        {nil, context}
+
+      match?(%{options: [{:tags, ^tags} | _]}, shared) ->
+        {shared, context}
+
+      true ->
+        shared = RenderPlan.share(Keyword.put(options, :tags, tags), struct, shared == true)
+        {shared, %{context | settings: {own, struct, shared}}}
+    end
+  end
+
+  defp share(context, _), do: {nil, context}
 
   # MG tag implementations can request a complete template rather than
   # the optimized instructions used by the built-in renderer.
@@ -62,10 +97,15 @@ defmodule Solid.Partial do
   end
 
   @doc false
-  def load(name, context, options) do
+  def load(name, context, options), do: fetch_template(name, context, options, nil)
+
+  defp fetch_template(name, context, options, shared) do
     {file_system, instance} = options[:file_system] || {Solid.BlankFileSystem, nil}
 
     case Solid.FileSystem.read(file_system, name, instance) do
+      {:ok, %Prepared{grammar: grammar, parsed: parsed}} when grammar == shared.grammar ->
+        {parsed, context}
+
       {:ok, file} ->
         cache = Keyword.get(options, :cache_module, Solid.Caching.NoCache)
 
@@ -151,7 +191,7 @@ defmodule Solid.Partial do
 
   defp for_render({:ok, %Solid.Template{plan: plan, tags: _} = template} = result)
        when is_list(plan) do
-    if template.tags == Solid.Tag.default_tags(),
+    if RenderPlan.default_tags?(template.tags),
       do: {:ok, RenderPlan.partial(template)},
       else: result
   end
@@ -233,19 +273,35 @@ defmodule Solid.Partial do
 
   def binding(_, source, context, opts), do: Argument.get(source, context, [], opts)
 
-  def bindings([], context, _options), do: {%{}, context}
-  def bindings(args, context, _options) when args == %{}, do: {%{}, context}
+  # An include starts from its parent scope, which saves a copy of the map
+  # for adding it last. The last argument of a name wins.
+  def bindings(args, context, options, base \\ %{})
+  def bindings([], context, _options, base), do: {base, context}
+  def bindings(args, context, _options, base) when args == %{}, do: {base, context}
 
-  def bindings([{key, arg}], context, options) do
+  # From four arguments on, building the map in one step is cheaper than a copy
+  # of it for each argument.
+  def bindings([_, _, _, _ | _] = args, context, options, base),
+    do: collect(args, context, options, Map.to_list(base), [])
+
+  def bindings([{key, arg} | rest], context, options, base) do
     {:ok, value, context} = Argument.get(arg, context, [], options)
-    {%{key => value}, context}
+    bindings(rest, context, options, Map.put(base, key, value))
   end
 
-  def bindings(arguments, context, options) do
-    Enum.reduce(arguments, {%{}, context}, fn {key, arg}, {vars, context} ->
+  def bindings(arguments, context, options, base) do
+    Enum.reduce(arguments, {base, context}, fn {key, arg}, {vars, context} ->
       {:ok, value, context} = Argument.get(arg, context, [], options)
       {Map.put(vars, key, value), context}
     end)
+  end
+
+  defp collect([], context, _, base, acc),
+    do: {:maps.from_list(:lists.reverse(acc, base)), context}
+
+  defp collect([{key, arg} | rest], context, options, base, acc) do
+    {:ok, value, context} = Argument.get(arg, context, [], options)
+    collect(rest, context, options, base, [{key, value} | acc])
   end
 
   def render("", _, context, _), do: {[], context}
@@ -266,21 +322,18 @@ defmodule Solid.Partial do
 
   # In a prepared render, the parent already checked the matcher and filter
   # options. Start an isolated scope and return only errors and parsed sources.
-  def render({:plan, entries}, inner, %{partials: partials} = context, options) do
-    inner = if is_struct(inner, Context), do: inner, else: %Context{counter_vars: inner}
+  def render({:plan, entries}, inner, %{partials: partials, render_mode: mode} = context, options) do
+    inner =
+      if is_struct(inner, Context),
+        do: %{inner | partials: partials, matcher_options: options, render_mode: mode},
+        else: %Context{
+          counter_vars: inner,
+          partials: partials,
+          matcher_options: options,
+          render_mode: mode
+        }
 
-    {text, inner} =
-      Renderer.render(
-        entries,
-        %{
-          inner
-          | partials: partials,
-            matcher_options: options,
-            render_mode: context.render_mode
-        },
-        options
-      )
-
+    {text, inner} = Renderer.render(entries, inner, options)
     finish(text, inner, context)
   catch
     {exp, text, inner} when exp in [:break_exp, :continue_exp] ->
@@ -294,6 +347,9 @@ defmodule Solid.Partial do
       {:error, errors, text} -> {text, Context.put_errors(context, Enum.reverse(errors))}
     end
   end
+
+  defp finish(text, %{partials: partials} = inner, %{partials: partials} = context),
+    do: {text, Context.put_errors(context, inner.errors)}
 
   defp finish(text, inner, context) do
     {text, Context.put_errors(%{context | partials: inner.partials}, inner.errors)}

@@ -133,13 +133,24 @@ defmodule Solid.ConditionExpression do
         options
       ) do
     with {:ok, right_value, context} <- eval(right, context, options),
-         {:ok, left_value, context} <- eval(%{condition | child_condition: nil}, context, options) do
+         {:ok, left_value, context} <- eval_one(condition, context, options) do
       value = if operator == :and, do: left_value and right_value, else: left_value or right_value
       {:ok, value, context}
     end
   end
 
-  def eval(%BinaryCondition{} = condition, context, options) do
+  def eval(condition, context, options) do
+    with {:ok, left_side, context} = result <- eval_one(condition, context, options) do
+      case condition.child_condition do
+        {:and, child_condition} when left_side -> eval(child_condition, context, options)
+        {:or, child_condition} when not left_side -> eval(child_condition, context, options)
+        _ -> result
+      end
+    end
+  end
+
+  # Evaluate a comparison or a value without the conditions chained to it.
+  defp eval_one(%BinaryCondition{} = condition, context, options) do
     {:ok, left_argument, context} =
       Argument.get_operand(
         condition.left_argument,
@@ -163,11 +174,11 @@ defmodule Solid.ConditionExpression do
            context.render_mode
          ) do
       {:error, reason} -> {:error, build_error(reason, condition.loc), context}
-      result -> eval_child_condition(result, condition, context, options)
+      result -> {:ok, result, context}
     end
   end
 
-  def eval(%UnaryCondition{} = condition, context, options) do
+  defp eval_one(%UnaryCondition{} = condition, context, options) do
     {:ok, argument, context} =
       if context.render_mode == :mg do
         Argument.get_operand(condition.argument, context, condition.argument_filters, options)
@@ -175,16 +186,7 @@ defmodule Solid.ConditionExpression do
         Argument.get(condition.argument, context, condition.argument_filters, options)
       end
 
-    UnaryCondition.eval(argument)
-    |> eval_child_condition(condition, context, options)
-  end
-
-  defp eval_child_condition(left_side, condition, context, options) do
-    case condition.child_condition do
-      {:and, child_condition} when left_side -> eval(child_condition, context, options)
-      {:or, child_condition} when not left_side -> eval(child_condition, context, options)
-      _ -> {:ok, left_side, context}
-    end
+    {:ok, UnaryCondition.eval(argument), context}
   end
 
   defp build_error(reason, loc), do: %Solid.ArgumentError{message: reason, loc: loc}
