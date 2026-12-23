@@ -1,3 +1,40 @@
+# v0.21.9-mg
+
+## Performance
+
+* Generalize `RenderPlan` v3 to cover `strict_filters: true`, overriding
+  `custom_filters`, custom `Solid.Matcher` implementations, struct roots,
+  custom tags, compound `and`/`or`/`elsif` conditions, multi-argument and
+  dynamic `include`/`render` tags, and dynamic `for` ranges. Preserve
+  lookup settings on `file_system:` renders (`if_and` ~72% faster) and
+  cache `filter_config` in `shared`.
+* Add `Solid.Template.recompile/1` for hosts rewriting `parsed_template`,
+  `Solid.Bundle` for immutable zero-copy `:persistent_term` theme bundles
+  and `Solid.FileSystem` access, `Solid.CompiledFilters` for compile-time
+  merged filter dispatch tables, and opt-in `fast_scopes: true` with
+  `Solid.Context.include_bindings/1` and `get_include_binding/2,3`.
+* Optimize hot paths across `IncludeTag.include_vars/2`,
+  `Solid.Matcher.Builtins`, `MGFilter`, `Solid.Filter` (linear overlapping
+  `replace_last`, binary guards, newline no-ops), `StandardFilter`,
+  `Argument`, `ForTag`, `HTML`, and `StringHelper`.
+
+## Notes
+
+* `strict_filters: true` renders 3–5× faster (`-65%` to `-79%`,
+  `loop_include` `-87%`, `include_for` `-91%`).
+* Yggdrasil storefront pages using `Solid.Bundle`,
+  `Solid.CompiledFilters`, and keeping plans gain `-14%` to `-18%` from
+  Solid v3 alone on `home`/`12`/`48` (`-35.5%` to `-51.5%` combined with
+  app-side bundle, image, money, and matcher optimizations).
+* Templates parsed with `tags: nil` now compile a plan like `[]`.
+* Unmodified callers that strip `plan: nil` see roughly unchanged to
+  `+1%`–`+4.6%` timings, and tiny non-strict templates/includes can pay a
+  small extra setup cost (`MG_PLAN` `normal` `+7.2%`, `include` `+21.0%`,
+  `many` `-2.7%`; `LIQUID_PLAN` `normal` `+1.5%`, `include` `+8.5%`,
+  `many` `-1.2%`).
+* Templates cached by v0.21.8-mg still work; the plan version is bumped
+  to 3 and rebuilds automatically.
+
 # v0.21.8-mg
 
 ## Performance
