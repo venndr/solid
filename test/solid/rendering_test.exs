@@ -257,15 +257,14 @@ defmodule Solid.RenderingTest do
     def names(_, opts), do: opts |> Keyword.keys() |> Enum.join(" ")
   end
 
-  test "a page parsed with nil for its tags passes on the options of a tree render" do
+  test "a page parsed with nil for its tags passes on the same options as default tags" do
     opts = [file_system: {Files, %{"row" => "{{ 1 | names }}"}}, custom_filters: OptionNames]
 
-    for {tags, names} <- [
-          {[], "file_system custom_filters"},
-          {[tags: nil], "tags file_system custom_filters"}
-        ] do
+    for tags <- [[], [tags: nil]] do
       template = Solid.parse!("{% include 'row' %}", tags)
-      assert template |> Solid.render!(%{}, opts) |> IO.iodata_to_binary() == names
+
+      assert template |> Solid.render!(%{}, opts) |> IO.iodata_to_binary() ==
+               "file_system custom_filters"
     end
   end
 

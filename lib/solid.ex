@@ -92,6 +92,20 @@ defmodule Solid do
 
     @doc false
     def new(entries), do: %__MODULE__{parsed_template: entries}
+
+    @doc """
+    Rebuilds the cached render plan from `template.parsed_template`.
+
+    Intended for hosts that rewrite a template's parsed tree after parsing.
+    """
+    @spec recompile(t()) :: t()
+    def recompile(%__MODULE__{parsed_template: parsed_template} = template) do
+      %{
+        template
+        | plan: RenderPlan.compile(parsed_template),
+          plan_version: RenderPlan.version()
+      }
+    end
   end
 
   defmodule RenderError do
@@ -220,9 +234,8 @@ defmodule Solid do
   defp compile_template(text, opts, parser) do
     with {:ok, parse_tree} <- Parser.parse_template(text, opts) do
       tags = Keyword.get(opts, :tags, Solid.Tag.default_tags())
-      default? = tags == Solid.Tag.default_tags()
-      plan = if default?, do: RenderPlan.compile(parse_tree)
-      tags = if not default?, do: tags
+      plan = RenderPlan.compile(parse_tree)
+      tags = if tags != Solid.Tag.default_tags(), do: tags
 
       {:ok, %Template{parsed_template: parse_tree, plan: plan, tags: tags, parser: parser}}
     else

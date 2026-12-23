@@ -84,6 +84,10 @@ defmodule Solid.Filter do
 
   def abs(input), do: Kernel.abs(input)
 
+  @compile {:inline, to_str: 1}
+  defp to_str(value) when is_binary(value), do: value
+  defp to_str(value), do: to_string(value)
+
   @doc """
   Concatenates two strings and returns the concatenated value.
 
@@ -91,7 +95,7 @@ defmodule Solid.Filter do
   "www.example.com/index.html"
   """
   @spec append(any, any) :: String.t()
-  def append(input, string), do: StringHelper.concat(to_string(input), to_string(string))
+  def append(input, string), do: StringHelper.concat(to_str(input), to_str(string))
 
   @doc """
   Limits a number to a minimum value.
@@ -124,7 +128,7 @@ defmodule Solid.Filter do
   "1"
   """
   @spec capitalize(any) :: String.t()
-  def capitalize(input), do: to_string(input) |> StringHelper.capitalize()
+  def capitalize(input), do: to_str(input) |> StringHelper.capitalize()
 
   @doc """
   Rounds the input up to the nearest whole number. Liquid tries to convert the input to a number before the filter is applied.
@@ -264,7 +268,7 @@ defmodule Solid.Filter do
   ""
   """
   @spec upcase(any) :: String.t()
-  def upcase(input), do: input |> to_string |> StringHelper.upcase()
+  def upcase(input), do: input |> to_str |> StringHelper.upcase()
 
   @doc """
   Makes each character in a string lowercase.
@@ -280,7 +284,7 @@ defmodule Solid.Filter do
   ""
   """
   @spec downcase(any) :: String.t()
-  def downcase(input), do: input |> to_string |> StringHelper.downcase()
+  def downcase(input), do: input |> to_str |> StringHelper.downcase()
 
   @doc """
   Returns the first item of an array.
@@ -377,7 +381,7 @@ defmodule Solid.Filter do
   [""]
   """
   @spec split(any, String.t()) :: list(String.t())
-  def split(input, pattern), do: to_string(input) |> String.split(pattern)
+  def split(input, pattern), do: to_str(input) |> String.split(pattern)
 
   @doc """
   Map through a list of hashes accessing `property`
@@ -469,7 +473,7 @@ defmodule Solid.Filter do
   "www.example.com/index.html"
   """
   @spec prepend(any, any) :: String.t()
-  def prepend(input, string), do: StringHelper.concat(to_string(string), to_string(input))
+  def prepend(input, string), do: StringHelper.concat(to_str(string), to_str(input))
 
   @doc """
   Removes every occurrence of the specified substring from a string.
@@ -512,7 +516,7 @@ defmodule Solid.Filter do
   """
   @spec replace(String.t(), String.t(), String.t()) :: String.t()
   def replace(input, string, replacement \\ "") do
-    input |> to_string |> String.replace(string, replacement)
+    input |> to_str |> String.replace(string, replacement)
   end
 
   @doc """
@@ -523,7 +527,7 @@ defmodule Solid.Filter do
   """
   @spec replace_first(String.t(), String.t(), String.t()) :: String.t()
   def replace_first(input, string, replacement \\ "") do
-    input |> to_string |> String.replace(string, replacement, global: false)
+    input |> to_str |> String.replace(string, replacement, global: false)
   end
 
   @doc """
@@ -534,21 +538,100 @@ defmodule Solid.Filter do
   """
   @spec replace_last(String.t(), String.t(), String.t()) :: String.t()
   def replace_last(input, string, replacement \\ "") do
-    input = to_string(input)
+    input = to_str(input)
 
     case last_index(input, string) do
       nil ->
         input
 
+      index when is_binary(string) ->
+        len = byte_size(string)
+        prefix = binary_part(input, 0, index)
+        suffix_start = index + len
+        suffix = binary_part(input, suffix_start, byte_size(input) - suffix_start)
+        prefix <> replacement <> suffix
+
       index ->
         {prefix, suffix} = String.split_at(input, index)
-
         prefix <> replace_first(suffix, string, replacement)
+    end
+  end
+
+  defp last_index("", _string), do: nil
+  defp last_index(input, ""), do: last_grapheme_start(input, 0, nil)
+
+  defp last_index(input, string) when is_binary(string) do
+    case :binary.match(input, string) do
+      :nomatch ->
+        nil
+
+      {first_pos, len} ->
+        size = byte_size(input)
+        pos = find_last_match(input, string, first_pos, len, size, first_pos)
+
+        if grapheme_boundary?(input, pos),
+          do: pos,
+          else: last_grapheme_match(input, string, 0, nil)
     end
   end
 
   defp last_index(input, string) do
     do_last_index(input, string, 0, nil)
+  end
+
+  defp find_last_match(_input, _string, last, len, size, pos) when pos + len >= size, do: last
+
+  defp find_last_match(input, string, _last, len, size, pos) when len > 16 do
+    first_byte = :binary.at(string, 0)
+    find_last_match_rev(input, string, first_byte, len, size - len, pos)
+  end
+
+  defp find_last_match(input, string, last, len, size, pos) do
+    next = pos + 1
+
+    case :binary.match(input, string, [{:scope, {next, size - next}}]) do
+      :nomatch -> last
+      {found, _} -> find_last_match(input, string, found, len, size, found)
+    end
+  end
+
+  defp find_last_match_rev(_input, _string, _first, _len, pos, floor) when pos <= floor, do: floor
+
+  defp find_last_match_rev(input, string, first, len, pos, floor) do
+    if :binary.at(input, pos) == first and binary_part(input, pos, len) == string do
+      pos
+    else
+      find_last_match_rev(input, string, first, len, pos - 1, floor)
+    end
+  end
+
+  defp grapheme_boundary?(_input, 0), do: true
+
+  defp grapheme_boundary?(input, pos) do
+    prev = :binary.at(input, pos - 1)
+    curr = :binary.at(input, pos)
+    prev < 128 and curr < 128 and not (prev == ?\r and curr == ?\n)
+  end
+
+  defp last_grapheme_start(input, byte_pos, last) do
+    case String.next_grapheme(input) do
+      {grapheme, rest} -> last_grapheme_start(rest, byte_pos + byte_size(grapheme), byte_pos)
+      nil -> last
+    end
+  end
+
+  defp last_grapheme_match("", _string, _byte_pos, last), do: last
+
+  defp last_grapheme_match(input, string, byte_pos, last) do
+    new_last = if String.starts_with?(input, string), do: byte_pos, else: last
+
+    case String.next_grapheme(input) do
+      {grapheme, rest} ->
+        last_grapheme_match(rest, string, byte_pos + byte_size(grapheme), new_last)
+
+      nil ->
+        new_last
+    end
   end
 
   defp do_last_index("", _string, _index, last), do: last
@@ -781,9 +864,18 @@ defmodule Solid.Filter do
   """
   @spec strip_newlines(iodata()) :: String.t()
   def strip_newlines(iodata) do
-    binary = IO.iodata_to_binary(iodata)
-    pattern = :binary.compile_pattern(["\r\n", "\n"])
-    String.replace(binary, pattern, "")
+    binary = if is_binary(iodata), do: iodata, else: IO.iodata_to_binary(iodata)
+
+    cond do
+      :binary.match(binary, "\n") == :nomatch ->
+        binary
+
+      :binary.match(binary, "\r") == :nomatch ->
+        :binary.replace(binary, "\n", "", [:global])
+
+      true ->
+        :binary.replace(binary, ["\r\n", "\n"], "", [:global])
+    end
   end
 
   @doc """
@@ -798,9 +890,18 @@ defmodule Solid.Filter do
   """
   @spec newline_to_br(iodata()) :: String.t()
   def newline_to_br(iodata) do
-    binary = IO.iodata_to_binary(iodata)
-    pattern = :binary.compile_pattern(["\r\n", "\n"])
-    String.replace(binary, pattern, fn x -> "<br />#{x}" end)
+    binary = if is_binary(iodata), do: iodata, else: IO.iodata_to_binary(iodata)
+
+    cond do
+      :binary.match(binary, "\n") == :nomatch ->
+        binary
+
+      :binary.match(binary, "\r") == :nomatch ->
+        :binary.replace(binary, "\n", "<br />\n", [:global])
+
+      true ->
+        String.replace(binary, :binary.compile_pattern(["\r\n", "\n"]), fn x -> "<br />" <> x end)
+    end
   end
 
   @doc """

@@ -32,6 +32,72 @@ defmodule Solid.Context do
         }
   @type scope :: :counter_vars | :vars | :iteration_vars
 
+  @include_bindings_key {__MODULE__, :include_bindings}
+  @parent_bindings_key {__MODULE__, :parent_bindings}
+
+  @doc """
+  Returns the bindings passed to the current `include` partial, or `%{}` when outside one.
+  """
+  @spec include_bindings(t()) :: map()
+  def include_bindings(%__MODULE__{registers: %{@include_bindings_key => bindings}})
+      when is_map(bindings),
+      do: bindings
+
+  def include_bindings(_context), do: %{}
+
+  @doc """
+  Returns the value of a binding passed to the current `include` partial, or `default` if absent.
+  """
+  @spec get_include_binding(t(), term(), term()) :: term()
+  def get_include_binding(context, key, default \\ nil) do
+    Map.get(include_bindings(context), key, default)
+  end
+
+  @doc false
+  def put_include_bindings(registers, bindings) when is_map(bindings) do
+    bindings =
+      if is_map_key(bindings, "parent"), do: Map.delete(bindings, "parent"), else: bindings
+
+    if map_size(bindings) == 0 do
+      registers
+    else
+      case registers do
+        %{@include_bindings_key => existing} when is_map(existing) and map_size(existing) > 0 ->
+          Map.put(registers, @include_bindings_key, Map.merge(existing, bindings))
+
+        _ ->
+          Map.put(registers, @include_bindings_key, bindings)
+      end
+    end
+  end
+
+  @doc false
+  def put_include_frame(registers, args) when is_map(args) do
+    args = if is_map_key(args, "parent"), do: Map.delete(args, "parent"), else: args
+
+    case registers do
+      %{@include_bindings_key => existing} when is_map(existing) and map_size(existing) > 0 ->
+        merged = if map_size(args) == 0, do: existing, else: Map.merge(existing, args)
+
+        registers
+        |> Map.put(@parent_bindings_key, existing)
+        |> Map.put(@include_bindings_key, merged)
+
+      _ when map_size(args) == 0 ->
+        registers
+
+      _ ->
+        Map.put(registers, @include_bindings_key, args)
+    end
+  end
+
+  @doc false
+  def parent_bindings(%__MODULE__{registers: %{@parent_bindings_key => bindings}})
+      when is_map(bindings),
+      do: bindings
+
+  def parent_bindings(_context), do: nil
+
   def put_errors(context, []), do: context
 
   def put_errors(context, errors) when is_list(errors) do
@@ -247,6 +313,22 @@ defmodule Solid.Context do
     data = Map.fetch!(context, scope)
 
     case context do
+      %{settings: {_, :fast_scopes, _, _, _}}
+      when scope in [:iteration_vars, :vars] and is_map(data) and not is_struct(data) ->
+        case variable do
+          [key | _] when not is_map_key(data, key) ->
+            {:error, :not_found}
+
+          _ ->
+            Solid.Matcher.Builtins.resolve(
+              context.matcher_module,
+              data,
+              variable,
+              opts,
+              context.render_mode
+            )
+        end
+
       # Use the Map implementation selected at render entry, even on empty
       # scopes. A struct still dispatches to its own protocol implementation.
       %{render_mode: :mg, matcher_module: Solid.Matcher, map_matcher: impl}
@@ -318,7 +400,86 @@ defmodule Solid.Context do
 
   defp get_from_scopes([], context, _variable, :nil_found, _), do: {:ok, nil, context}
 
-  defp get_from_scopes([scope | scopes], context, variable, found, opts) do
+  defp get_from_scopes([:counter_vars] = scopes, context, [key | keys] = variable, found, opts) do
+    case context do
+      %{settings: {_, :fast_scopes, _, _, _}, registers: %{@include_bindings_key => bindings}}
+      when key != "parent" and is_map_key(bindings, key) ->
+        case Solid.Matcher.Builtins.resolve(
+               context.matcher_module,
+               bindings,
+               variable,
+               opts,
+               context.render_mode
+             ) do
+          {:ok, value} -> {:ok, value, context}
+          _ -> {:ok, nil, context}
+        end
+
+      %{settings: {_, :fast_scopes, _, _, _}, registers: %{@parent_bindings_key => parent}}
+      when key == "parent" ->
+        case keys do
+          [] when is_map(context.counter_vars) and not is_struct(context.counter_vars) ->
+            {:ok, Map.merge(context.counter_vars, parent), context}
+
+          [] ->
+            {:ok, Map.put(parent, "parent", context.counter_vars), context}
+
+          [sub | _] when is_map_key(parent, sub) ->
+            case Solid.Matcher.Builtins.resolve(
+                   context.matcher_module,
+                   parent,
+                   keys,
+                   opts,
+                   context.render_mode
+                 ) do
+              {:ok, value} -> {:ok, value, context}
+              _ -> {:ok, nil, context}
+            end
+
+          ["parent" | rest] when is_struct(context.counter_vars) ->
+            get_from_fast_counter(context, rest, found, opts)
+
+          _ when is_struct(context.counter_vars) ->
+            {:ok, nil, context}
+
+          _ ->
+            get_from_fast_counter(context, keys, found, opts)
+        end
+
+      _ ->
+        do_get_from_scopes(scopes, context, variable, found, opts)
+    end
+  end
+
+  defp get_from_scopes(scopes, context, variable, found, opts),
+    do: do_get_from_scopes(scopes, context, variable, found, opts)
+
+  defp get_from_fast_counter(context, keys, found, opts) do
+    case Solid.Matcher.Builtins.resolve(
+           context.matcher_module,
+           context.counter_vars,
+           keys,
+           opts,
+           context.render_mode
+         ) do
+      {:ok, nil} ->
+        {:ok, nil, context}
+
+      {:ok, value} ->
+        {:ok, value, context}
+
+      {:error, {:protocol_not_implemented, _} = reason} when context.render_mode != :mg ->
+        {:error, {reason, ["parent" | keys]}, context}
+
+      _ when found == :nil_found ->
+        {:ok, nil, context}
+
+      _ ->
+        {:error, {:not_found, ["parent" | keys]}, context}
+    end
+  end
+
+  defp do_get_from_scopes([scope | scopes], context, variable, found, opts) do
     case get_from_scope(context, scope, variable, opts) do
       {:ok, nil} ->
         get_from_scopes(scopes, context, variable, :nil_found, opts)

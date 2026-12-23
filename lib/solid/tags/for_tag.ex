@@ -210,14 +210,16 @@ defmodule Solid.Tags.ForTag do
     # Planned list loops do not need a metadata map for every item.
     defp do_for(
            values,
-           %{body: {:items, body}} = tag,
+           %{body: {:items, body}, variable: %{identifier: key}},
            _,
            size,
            %{iteration_vars: vars} = context,
            options
          )
-         when is_list(values) and map_size(vars) == 0 do
-      key = tag.variable.identifier
+         when is_list(values) and
+                (map_size(vars) == 0 or
+                   (context.render_mode == :mg and not is_map_key(vars, key) and
+                      key != "forloop")) do
       {rows, context} = Solid.Renderer.render_items(values, key, body, context, options)
       {rows, remember_loop(context, key, size, :repeat)}
     end
@@ -283,27 +285,21 @@ defmodule Solid.Tags.ForTag do
 
     # Each row overwrites forloop before it can be read. Carry the scope
     # to restore and write it once at the end, instead of twice per row.
-    defp render_rows(
-           [],
-           _,
-           {_, _, %{"forloop" => saved}, _},
-           _,
-           %{render_mode: :mg} = context,
-           _,
-           acc
-         ) do
+    defp finish_rows({_, _, %{"forloop" => saved}, _}, %{render_mode: :mg} = context, acc) do
       {acc, %{context | iteration_vars: Map.put(context.iteration_vars, "forloop", saved)}}
     end
 
-    defp render_rows([], _, _, _, context, _, acc), do: {acc, context}
+    defp finish_rows(_, context, acc), do: {acc, context}
+
+    defp render_rows([], _, loop, _, context, _, acc), do: finish_rows(loop, context, acc)
 
     defp render_rows([value | rest], index, loop, body, context, options, acc) do
-      render_row(value, rest, index, loop, body, context, options, acc)
+      render_row(value, rest, nil, 0, index, loop, body, context, options, acc)
     end
 
-    # Walk ranges one value at a time, including descending, reversed segments.
+    # Walk ranges one value at a time without allocating a Range struct per step.
     defp render_rows(
-           %Range{first: value, last: last, step: step} = range,
+           %Range{first: value, last: last, step: step},
            index,
            loop,
            body,
@@ -311,26 +307,34 @@ defmodule Solid.Tags.ForTag do
            options,
            acc
          ) do
-      rest = if value == last, do: [], else: %{range | first: value + step}
-      render_row(value, rest, index, loop, body, context, options, acc)
+      render_row(value, :range, last, step, index, loop, body, context, options, acc)
     end
 
-    defp render_row(value, rest, index, loop, body, context, options, acc) do
+    defp render_row(value, rest, last, step, index, loop, body, context, options, acc) do
       {key, length, initial, for_name} = loop
-      vars = Map.put(context.iteration_vars, key, value)
 
       vars =
         if key == "forloop" do
-          vars
+          Map.put(context.iteration_vars, "forloop", value)
         else
-          fields = loop_fields(index, length)
-
           fields =
             if context.render_mode == :mg,
-              do: fields,
-              else: Map.merge(fields, %{"parentloop" => initial["forloop"], "name" => for_name})
+              do: loop_fields(index, length),
+              else: loop_fields(index, length, initial["forloop"], for_name)
 
-          Map.put(vars, "forloop", fields)
+          case context.iteration_vars do
+            iter when map_size(iter) == 0 ->
+              %{key => value, "forloop" => fields}
+
+            %{"forloop" => _} = iter when map_size(iter) == 1 ->
+              %{key => value, "forloop" => fields}
+
+            %{^key => _, "forloop" => _} = iter ->
+              %{iter | key => value, "forloop" => fields}
+
+            iter ->
+              Map.merge(iter, %{key => value, "forloop" => fields})
+          end
         end
 
       result =
@@ -351,7 +355,7 @@ defmodule Solid.Tags.ForTag do
               do: put_elem(loop, 2, context.iteration_vars),
               else: loop
 
-          render_rows(rest, index + 1, loop, body, context, options, [row | acc])
+          next_row(value, rest, last, step, index + 1, loop, body, context, options, [row | acc])
 
         {row, context} ->
           loop =
@@ -359,9 +363,20 @@ defmodule Solid.Tags.ForTag do
               do: put_elem(loop, 2, context.iteration_vars),
               else: loop
 
-          render_rows(rest, index + 1, loop, body, context, options, [row | acc])
+          next_row(value, rest, last, step, index + 1, loop, body, context, options, [row | acc])
       end
     end
+
+    @compile {:inline, next_row: 10}
+    defp next_row(value, :range, last, _step, _index, loop, _body, context, _options, acc)
+         when value == last,
+         do: finish_rows(loop, context, acc)
+
+    defp next_row(value, :range, last, step, index, loop, body, context, options, acc),
+      do: render_row(value + step, :range, last, step, index, loop, body, context, options, acc)
+
+    defp next_row(_value, rest, _last, _step, index, loop, body, context, options, acc),
+      do: render_rows(rest, index, loop, body, context, options, acc)
 
     defp loop_fields(index, length) do
       %{
@@ -372,6 +387,20 @@ defmodule Solid.Tags.ForTag do
         "first" => index == 0,
         "last" => length == index + 1,
         "length" => length
+      }
+    end
+
+    defp loop_fields(index, length, parentloop, for_name) do
+      %{
+        "index" => index + 1,
+        "index0" => index,
+        "rindex" => length - index,
+        "rindex0" => length - index - 1,
+        "first" => index == 0,
+        "last" => length == index + 1,
+        "length" => length,
+        "parentloop" => parentloop,
+        "name" => for_name
       }
     end
 

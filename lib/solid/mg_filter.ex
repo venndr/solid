@@ -135,13 +135,48 @@ defmodule Solid.MGFilter do
       # With no custom module, MG tried the options arity first. An
       # ArgumentError or UndefinedFunctionError retried the shorter form.
       is_map_key(@filters, {name, arity + 1}) and !opts[:custom_filters] ->
-        case invoke(Map.fetch!(@filters, {name, arity + 1}), args ++ [opts], next) do
-          :error -> invoke(fun, args, next)
-          result -> result
-        end
+        if is_list(opts),
+          do: probe_optional(name, args, fun, opts, next),
+          else: probe_with_opts(name, arity, args, fun, opts, next)
 
       true ->
         invoke(fun, args, next)
+    end
+  end
+
+  defp probe_optional(:round, [input] = args, fun, _opts, next) do
+    if usable?(input, next), do: invoke(fun, args, next), else: :fallback
+  end
+
+  defp probe_optional(name, [_input, _arg], _fun, _opts, _next)
+       when name in [:slice, :replace, :replace_first],
+       do: :fallback
+
+  defp probe_optional(:truncate, [input, length], _fun, _opts, _next) do
+    cond do
+      not is_binary(input) -> :fallback
+      String.length(input) > length -> :fallback
+      true -> {:ok, input}
+    end
+  end
+
+  defp probe_optional(:truncatewords, [input, max_words] = args, fun, _opts, next) do
+    cond do
+      is_nil(input) -> {:ok, ""}
+      not is_binary(input) -> :fallback
+      length(String.split(input, " ")) > max_words -> invoke(fun, args, next)
+      usable?(nil, next) -> {:ok, nil}
+      true -> :fallback
+    end
+  end
+
+  defp probe_optional(name, args, fun, opts, next),
+    do: probe_with_opts(name, length(args), args, fun, opts, next)
+
+  defp probe_with_opts(name, arity, args, fun, opts, next) do
+    case invoke(Map.fetch!(@filters, {name, arity + 1}), args ++ [opts], next) do
+      :error -> invoke(fun, args, next)
+      result -> result
     end
   end
 

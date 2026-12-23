@@ -157,8 +157,31 @@ defmodule Solid.Argument do
           {:ok, iodata | byte, Context.t()}
   def render(arg, context, filters, opts \\ [], format \\ :text) do
     case get(arg, context, filters, opts) do
-      {:ok, value, _} = text when is_binary(value) -> text
-      {:ok, value, context} -> {:ok, printed(value, arg, context, filters, format), context}
+      {:ok, value, _} = text when is_binary(value) ->
+        text
+
+      {:ok, nil, context} ->
+        {:ok, "", context}
+
+      {:ok, true, context} ->
+        {:ok, "true", context}
+
+      {:ok, false, context} ->
+        {:ok, "false", context}
+
+      {:ok, value, context} when is_float(value) ->
+        text =
+          if context.render_mode == :mg,
+            do: Float.to_string(value),
+            else: Solid.NumberHelper.float_to_string(value)
+
+        {:ok, text, context}
+
+      {:ok, value, context} when is_integer(value) and format != :echo ->
+        {:ok, Integer.to_string(value), context}
+
+      {:ok, value, context} ->
+        {:ok, printed(value, arg, context, filters, format), context}
     end
   end
 
@@ -229,7 +252,15 @@ defmodule Solid.Argument do
 
   @doc false
   def stringify!(value, _) when is_binary(value), do: value
+  def stringify!(nil, _), do: ""
+  def stringify!(true, _), do: "true"
+  def stringify!(false, _), do: "false"
   def stringify!(value, _) when is_integer(value), do: Integer.to_string(value)
+
+  def stringify!(value, :liquid) when is_float(value),
+    do: Solid.NumberHelper.float_to_string(value)
+
+  def stringify!(value, :mg) when is_float(value), do: Float.to_string(value)
   def stringify!(value, :liquid), do: stringify!(value)
 
   def stringify!(value, :mg) do
@@ -240,6 +271,9 @@ defmodule Solid.Argument do
 
   @doc false
   def stringify!(value) when is_binary(value), do: value
+  def stringify!(nil), do: ""
+  def stringify!(true), do: "true"
+  def stringify!(false), do: "false"
   def stringify!(value) when is_integer(value), do: Integer.to_string(value)
 
   def stringify!(value) when is_list(value) do
@@ -369,10 +403,24 @@ defmodule Solid.Argument do
   # In MG a literal path can usually go straight to the scopes. The settings are
   # for the very list of options a render started with, so check other lists.
   # Never compare them by value: they can hold all of an application's files.
-  defp resolve(arg, %{settings: {own, struct, _}} = context, opts) when struct != nil do
+  defp resolve(arg, %{settings: {_own, mode, struct, _filter_config, _shared}} = context, opts)
+       when mode in [:mg_host, :builtin] and struct != nil do
     with %Variable{identifier: id, accesses: accesses} when is_binary(id) <- arg,
          path when is_list(path) <- path(accesses),
          # A tag can still have changed the context since the render started
+         %{render_mode: :mg, matcher_module: Solid.Matcher, map_matcher: impl}
+         when impl not in [nil, :fallback] <- context,
+         true <- default_search?(opts) do
+      {:ok, Solid.Matcher.Builtins.find(context, struct, [id | path], opts), context}
+    else
+      _ -> search(arg, context, opts)
+    end
+  end
+
+  # Older serialized contexts carried a 3-tuple settings field.
+  defp resolve(arg, %{settings: {own, struct, _}} = context, opts) when struct != nil do
+    with %Variable{identifier: id, accesses: accesses} when is_binary(id) <- arg,
+         path when is_list(path) <- path(accesses),
          %{render_mode: :mg, matcher_module: Solid.Matcher, map_matcher: impl}
          when impl not in [nil, :fallback] <- context,
          true <- :erts_debug.same(own, opts) or default_search?(opts) do
@@ -522,6 +570,15 @@ defmodule Solid.Argument do
       [arg] ->
         {:ok, value, context} = get(arg, context, [], opts)
         {[input, value], context}
+
+      [%Literal{value: v1}, %Literal{value: v2}]
+      when not is_struct(v1) and not is_struct(v2) ->
+        {[input, v1, v2], context}
+
+      [arg1, arg2] ->
+        {:ok, v1, context} = get(arg1, context, [], opts)
+        {:ok, v2, context} = get(arg2, context, [], opts)
+        {[input, v1, v2], context}
 
       args ->
         {values, context} = positional_args(args, context, opts)

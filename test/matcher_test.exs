@@ -101,5 +101,28 @@ defmodule MatcherTest do
         end
       )
     end
+
+    test "list index 0, leaf lookup and mg_mode? option lookup" do
+      assert {:ok, "a"} = Solid.Matcher.Default.List.match(["a", "b"], [0], [])
+      assert {:ok, "a"} = Solid.Matcher.Default.List.match(["a", "b"], ["first"], [])
+      assert {:error, :not_found} = Solid.Matcher.Default.List.match([], [0], [])
+      assert {:ok, nil} = Solid.Matcher.Default.List.match([], ["first"], [])
+      assert {:ok, 42} = Solid.Matcher.Builtins.lookup(42, [], [])
+
+      assert {:error, :not_found} =
+               Solid.Matcher.Default.Map.match(%{"k" => 1}, ["first"], [
+                 {Solid.Matcher.Builtins, :mg}
+               ])
+
+      assert {:error, :not_found} =
+               Solid.Matcher.Default.BitString.match(
+                 "abc",
+                 ["last"],
+                 [foo: 1] ++ [{Solid.Matcher.Builtins, :mg}]
+               )
+
+      assert {:ok, "c"} =
+               Solid.Matcher.Default.BitString.match("abc", ["last"], [])
+    end
   end
 end

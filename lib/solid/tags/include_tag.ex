@@ -78,6 +78,7 @@ defmodule Solid.Tags.IncludeTag do
 
   # A plan finds the parent by itself. A scope needs it, and adding it last
   # would copy the map once more.
+  defp base(%{partials: {_, _, _, _}}), do: %{}
   defp base(%{partials: {_, _, _}}), do: %{}
   defp base(context), do: %{"parent" => context.counter_vars}
 
@@ -113,8 +114,15 @@ defmodule Solid.Tags.IncludeTag do
     do: {[[Solid.Renderer.text(text, context.render_mode)]], context}
 
   defp render_rows(args, {:inline, entries}, context, options) when is_map(args) do
-    {text, context} = Solid.Renderer.render_include(entries, args, context, options)
-    {[text], context}
+    case context.settings do
+      {_, mode, _, _, _} when mode != :builtin ->
+        {row, context} = row(args, {:plan, entries}, context, options)
+        {[row], context}
+
+      _ ->
+        {text, context} = Solid.Renderer.render_include(entries, args, context, options)
+        {[text], context}
+    end
   end
 
   defp render_rows(args, template, context, options) when is_map(args) do
@@ -123,16 +131,22 @@ defmodule Solid.Tags.IncludeTag do
   end
 
   defp render_rows({items, key, args}, {:inline, entries}, context, options) do
-    {binding, vars} = row_scope(key, args, context)
+    case context.settings do
+      {_, mode, _, _, _} when mode != :builtin ->
+        render_rows({items, key, args}, {:plan, entries}, context, options)
 
-    inner = %Context{
-      counter_vars: vars,
-      matcher_options: options,
-      render_mode: context.render_mode
-    }
+      _ ->
+        {binding, vars} = row_scope(key, args, context)
 
-    {rows, inner} = Solid.Renderer.render_rows(items, binding, entries, inner, options)
-    {rows, Context.put_errors(context, inner.errors)}
+        inner = %Context{
+          counter_vars: vars,
+          matcher_options: options,
+          render_mode: context.render_mode
+        }
+
+        {rows, inner} = Solid.Renderer.render_rows(items, binding, entries, inner, options)
+        {rows, Context.put_errors(context, inner.errors)}
+    end
   end
 
   # A custom matcher or parser needs the full template. Choose the render
@@ -187,10 +201,17 @@ defmodule Solid.Tags.IncludeTag do
       end
 
     locals
-    |> Map.merge(context.vars)
-    |> Map.merge(context.iteration_vars)
-    |> Map.put("parent", context.counter_vars)
+    |> merge_nonempty(context.vars)
+    |> merge_nonempty(context.iteration_vars)
+    |> put_parent(context.counter_vars)
   end
+
+  defp merge_nonempty(left, right) when map_size(right) == 0, do: left
+  defp merge_nonempty(left, right) when map_size(left) == 0, do: right
+  defp merge_nonempty(left, right), do: Map.merge(left, right)
+
+  defp put_parent(%{"parent" => current} = merged, parent) when current === parent, do: merged
+  defp put_parent(merged, parent), do: Map.put(merged, "parent", parent)
 
   defp bindings(nil, _name, args, context, _options), do: {args, context}
 

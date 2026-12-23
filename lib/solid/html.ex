@@ -82,12 +82,20 @@ defmodule Solid.HTML do
   ]
 
   for {match, insert} <- escapes do
-    defp to_iodata(<<unquote(match), rest::bits>>, skip, original, acc) do
+    defp to_iodata(<<unquote(match), rest::binary>>, skip, original, acc) do
       to_iodata(rest, skip + 1, original, [acc | unquote(insert)])
     end
   end
 
-  defp to_iodata(<<_char, rest::bits>>, skip, original, acc) do
+  defp to_iodata(<<a::56, b::56, rest::binary>>, skip, original, acc)
+       when escape_free(a) and escape_free(b),
+       do: to_iodata(rest, skip, original, acc, 14)
+
+  defp to_iodata(<<chunk::56, rest::binary>>, skip, original, acc)
+       when escape_free(chunk),
+       do: to_iodata(rest, skip, original, acc, 7)
+
+  defp to_iodata(<<_char, rest::binary>>, skip, original, acc) do
     to_iodata(rest, skip, original, acc, 1)
   end
 
@@ -96,7 +104,7 @@ defmodule Solid.HTML do
   end
 
   for {match, insert} <- escapes do
-    defp to_iodata(<<unquote(match), rest::bits>>, skip, original, acc, len) do
+    defp to_iodata(<<unquote(match), rest::binary>>, skip, original, acc, len) do
       part = binary_part(original, skip, len)
       to_iodata(rest, skip + len + 1, original, [acc, part | unquote(insert)])
     end
@@ -110,7 +118,7 @@ defmodule Solid.HTML do
        when escape_free(chunk),
        do: to_iodata(rest, skip, original, acc, len + 7)
 
-  defp to_iodata(<<_char, rest::bits>>, skip, original, acc, len) do
+  defp to_iodata(<<_char, rest::binary>>, skip, original, acc, len) do
     to_iodata(rest, skip, original, acc, len + 1)
   end
 

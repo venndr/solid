@@ -146,4 +146,97 @@ defmodule Solid.RenderPlanTest do
     assert IO.iodata_to_binary(text) ==
              "{{ r }}\nab\n00\n123\nyes\n&lt;b&gt;hi&lt;/b&gt;\n"
   end
+
+  defmodule LiquidFiles do
+    @behaviour Solid.FileSystem
+    @impl true
+    def read_template_file(name, files) do
+      if pid = Process.get(:liq_fs_spy), do: send(pid, {:liq_read, name})
+      Map.fetch!(files, name)
+    end
+  end
+
+  defmodule LiquidFilters do
+    def rp_liq_yell(v), do: String.upcase(to_string(v)) <> "!"
+    def boom(_v), do: raise(ArgumentError, "boom")
+    def upcase(v, _opts), do: "O:" <> to_string(v)
+    def upcase(_v), do: raise("opts arity preferred")
+  end
+
+  test "Liquid plan v3 parity for strict_filters, overrides, compound conds, elsif, and nested includes" do
+    files = %{
+      "outer" => "{% include 'inner', x: y %}{% include 'inner', x: y %}",
+      "inner" => "[{{ x | rp_liq_yell }}]"
+    }
+
+    opts = [
+      file_system: {LiquidFiles, files},
+      custom_filters: LiquidFilters,
+      strict_filters: true
+    ]
+
+    for source <- [
+          "{{ a | upcase }}|{{ a | rp_liq_yell }}|{{ a | missing }}|{{ a | boom }}",
+          "{% if a == 'hi' and b %}Y{% elsif c < 1 %}E{% else %}N{% endif %}",
+          "{% if a | missing %}X{% elsif b %}Y{% endif %}",
+          "{% include 'outer', y: a %}",
+          "{% render 'inner', x: a %}"
+        ] do
+      tpl = Solid.parse!(source)
+      data = %{"a" => "hi", "b" => true, "c" => "str"}
+
+      assert Solid.render_with_errors(tpl, data, opts) ===
+               Solid.render_with_errors(%{tpl | plan: nil}, data, opts)
+    end
+
+    # Nested tree-path include threads partials memo (strict_variables forces tree path)
+    strict_tpl = Solid.parse!("{% include 'outer', y: a %}")
+    strict_opts = [strict_variables: true] ++ opts
+
+    assert Solid.render_with_errors(strict_tpl, %{"a" => "hi"}, strict_opts) ===
+             Solid.render_with_errors(%{strict_tpl | plan: nil}, %{"a" => "hi"}, strict_opts)
+  end
+
+  test "Partial.render/4 threads partials memo across nested %Solid.Template{} includes" do
+    files = %{
+      "outer" => "{% include 'inner' %}{% include 'inner' %}",
+      "inner" => "{{ x }}"
+    }
+
+    outer_tpl = Solid.parse!(files["outer"])
+    opts = [file_system: {LiquidFiles, files}]
+
+    ctx = %Solid.Context{
+      counter_vars: %{"x" => "ok"},
+      render_mode: :mg,
+      partials: {LiquidFiles, files, %{}, nil},
+      matcher_options: opts
+    }
+
+    {text, updated} = Solid.Partial.render(outer_tpl, %{"x" => "ok"}, ctx, opts)
+    assert IO.iodata_to_binary(text) == "okok"
+    {_, _, memo, _} = updated.partials
+    assert is_map_key(memo, "{{ x }}")
+  end
+
+  test "Liquid unless and compound condition filters preserve on_false error discarding and short-circuiting" do
+    for source <- [
+          "{% unless false | nope %}A{% else %}B{% endunless %}",
+          "{% unless true | nope %}A{% else %}B{% endunless %}",
+          "{% unless 'str' < 1 %}A{% else %}B{% endunless %}",
+          "{% if true or true | nope2 %}A{% else %}B{% endif %}",
+          "{% if false and true | nope2 %}A{% else %}B{% endif %}",
+          "{% if false or true | nope2 %}A{% else %}B{% endif %}",
+          "{% if true and true | nope2 %}A{% else %}B{% endif %}",
+          "{% unless false or true | nope2 %}A{% else %}B{% endunless %}"
+        ] do
+      tpl = Solid.parse!(source)
+
+      assert Solid.render_with_errors(tpl, %{}, strict_filters: true) ===
+               Solid.render_with_errors(%{tpl | plan: nil}, %{}, strict_filters: true)
+
+      assert Solid.render(tpl, %{}, strict_filters: true) ===
+               Solid.render(%{tpl | plan: nil}, %{}, strict_filters: true)
+    end
+  end
 end

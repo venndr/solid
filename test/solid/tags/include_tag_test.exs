@@ -406,11 +406,12 @@ defmodule Solid.Tags.IncludeTagTest do
   test "a loop without a plan reads a partial for every row but parses its source once" do
     page = Solid.parse!("{% for i in (1..3) %}{% include 'row' %}{% endfor %}")
     :erlang.trace_pattern({Solid, :parse, 2}, true, [])
+    :erlang.trace_pattern({Solid.RenderPlan, :parse_partial, 1}, true, [])
 
     task =
       Task.async(fn ->
         receive do: (:start -> :ok)
-        opts = [file_system: {Files, %{"row" => "{{ i }}"}}, strict_filters: true]
+        opts = [file_system: {Files, %{"row" => "{{ i }}"}}, strict_variables: true]
         text = page |> Solid.render!(%{}, opts) |> IO.iodata_to_binary()
         {text, Process.info(self(), :messages)}
       end)
@@ -421,6 +422,21 @@ defmodule Solid.Tags.IncludeTagTest do
     assert Task.await(task) == {"123", {:messages, reads}}
     assert_receive {:trace, _, :call, {_, :parse, ["{{ i }}", _]}}
     refute_receive {:trace, _, :call, {_, :parse, _}}
+
+    strict_task =
+      Task.async(fn ->
+        receive do: (:start -> :ok)
+        opts = [file_system: {Files, %{"row" => "{{ i }}"}}, strict_filters: true]
+        text = page |> Solid.render!(%{}, opts) |> IO.iodata_to_binary()
+        {text, Process.info(self(), :messages)}
+      end)
+
+    :erlang.trace(strict_task.pid, true, [:call])
+    send(strict_task.pid, :start)
+    assert Task.await(strict_task) == {"123", {:messages, reads}}
+    assert_receive {:trace, _, :call, {Solid.RenderPlan, :parse_partial, ["{{ i }}"]}}
+    refute_receive {:trace, _, :call, {Solid.RenderPlan, :parse_partial, _}}
+    refute_receive {:trace, _, :call, {Solid, :parse, _}}
   end
 
   test "a repeated source reuses the key but respects every cache response" do

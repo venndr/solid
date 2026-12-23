@@ -44,4 +44,31 @@ defmodule Solid.FileSystemTest do
     assert "/some/path/dir/mypartial.html" ==
              LocalFileSystem.full_path("dir/mypartial", file_system)
   end
+
+  test "RenderPlan.prepared/1 unwraps default-grammar Template results and preserves custom ones" do
+    tpl = Solid.parse!("Hi {{ name }}")
+
+    default_prepared = %Solid.FileSystem.Prepared{
+      source: "Hi {{ name }}",
+      parsed: {:ok, tpl},
+      result: {:ok, tpl},
+      parser: Solid.Parser,
+      grammar: nil
+    }
+
+    assert {:ok, {:inline, _}} = Solid.RenderPlan.prepared(default_prepared)
+
+    custom_tags = Map.put(Solid.Tag.default_tags(), "current_line", CustomTags.CurrentLine)
+    custom_tpl = Solid.parse!("{% current_line %}", tags: custom_tags)
+
+    custom_prepared = %Solid.FileSystem.Prepared{
+      source: "{% current_line %}",
+      parsed: {:ok, custom_tpl},
+      result: {:ok, custom_tpl},
+      parser: Solid.Parser,
+      grammar: Solid.FileSystem.grammar(tags: custom_tags)
+    }
+
+    assert {:ok, ^custom_tpl} = Solid.RenderPlan.prepared(custom_prepared)
+  end
 end

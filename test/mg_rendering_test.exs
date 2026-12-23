@@ -387,4 +387,105 @@ defmodule Solid.MGRenderingTest do
     assert {:error, _} = Solid.parse(source, parser: Solid.MGRestrictedParser)
     assert {:ok, _, "", _, _, _} = Solid.Parser.parse(source)
   end
+
+  test "replace_last, strip_newlines and newline_to_br preserve edge semantics" do
+    assert Solid.Filter.replace_last("aaaaa", "aa", "b") == "aaab"
+    assert Solid.Filter.replace_last("abc", "", "#") == "ab#c"
+    assert Solid.Filter.replace_last("", "", "#") == ""
+    assert Solid.Filter.replace_last("e\u0301", "\u0301", "x") == "e\u0301"
+    assert Solid.Filter.replace_last("a\r\nb", "\n", "x") == "a\r\nb"
+    assert Solid.Filter.replace_last("caféé", "é", "!") == "café!"
+    assert Solid.Filter.replace_last("a" <> <<255>> <> "a", "a", "b") == "a" <> <<255>> <> "b"
+
+    long_needle = String.duplicate("a", 20)
+
+    assert Solid.Filter.replace_last(String.duplicate("a", 40), long_needle, "b") ==
+             String.duplicate("a", 20) <> "b"
+
+    assert Solid.Filter.strip_newlines("plain") === "plain"
+    assert Solid.Filter.strip_newlines("a\nb\rc") == "ab\rc"
+    assert Solid.Filter.strip_newlines("a\r\nb\nc") == "abc"
+    assert Solid.Filter.newline_to_br("plain") === "plain"
+    assert Solid.Filter.newline_to_br("a\nb\nc") == "a<br />\nb<br />\nc"
+    assert Solid.Filter.newline_to_br("a\r\nb\nc") == "a<br />\r\nb<br />\nc"
+  end
+
+  test "MGFilter optional-arity shortcuts match probe semantics and preserve quirks" do
+    assert Solid.MGFilter.run(:round, [1.2], [], :output) == {:ok, 1}
+    assert Solid.MGFilter.run(:round, ["1.2"], [], :output) == :error
+    assert Solid.MGFilter.run(:slice, ["abcd", 1], [], :output) == :fallback
+
+    assert Solid.MGFilter.run(:slice, ["abcd", 1], [custom_filters: Filters], :output) ==
+             {:ok, "b"}
+
+    assert Solid.MGFilter.run(:replace, ["abc", "a"], [], :output) == :fallback
+    assert Solid.MGFilter.run(:replace, ["abc", "z"], [], :output) == :fallback
+
+    assert Solid.MGFilter.run(:replace, ["abc", "a"], [custom_filters: Filters], :output) ==
+             {:ok, "bc"}
+
+    assert Solid.MGFilter.run(:replace_first, ["aba", "a"], [], :output) == :fallback
+
+    assert Solid.MGFilter.run(:replace_first, ["aba", "a"], [custom_filters: Filters], :output) ==
+             {:ok, "ba"}
+
+    assert Solid.MGFilter.run(:truncate, ["hello world", 5], [], :output) == :fallback
+    assert Solid.MGFilter.run(:truncate, ["hi", 5], [], :output) == {:ok, "hi"}
+    assert Solid.MGFilter.run(:truncate, ["hi", "x"], [], :output) == {:ok, "hi"}
+    assert Solid.MGFilter.run(:truncate, [123, 5], [], :output) == :fallback
+    assert Solid.MGFilter.run(:truncatewords, [nil, 2], [], :output) == {:ok, ""}
+    assert Solid.MGFilter.run(:truncatewords, [123, 2], [], :output) == :fallback
+
+    assert Solid.MGFilter.run(:truncatewords, ["hello world", 1], [], :output) ==
+             {:ok, "hello..."}
+
+    assert Solid.MGFilter.run(:truncatewords, ["hello world", 1.5], [], :output) == :fallback
+    assert Solid.MGFilter.run(:truncatewords, ["hello", 5], [], :output) == {:ok, nil}
+    assert Solid.MGFilter.run(:where, [[%{"a" => 1}], "a"], [], :output) == {:ok, []}
+    assert Solid.MGFilter.run(:join, [["a", "b"]], [], :output) == :fallback
+  end
+
+  test "sequential MG loops, ranges, floats and echo raw bytes match both execution paths" do
+    source =
+      "{% for x in a %}{{ x }}{% endfor %}|{% for y in b %}{{ y }}{% endfor %}|" <>
+        "{% for i in (1..3) %}{{ i }}{% endfor %}|{% echo byte %}|{{ big }}|{{ flag }}|{{ nil_v }}|{{ neg }}"
+
+    data = %{
+      "a" => [1, 2],
+      "b" => [3, 4],
+      "byte" => 65,
+      "big" => 1.0e15,
+      "flag" => true,
+      "nil_v" => nil,
+      "neg" => false
+    }
+
+    assert render(source, data) == "12|34|123|A|1.0e15|true||false"
+
+    page = Solid.parse!(source)
+    assert {:ok, liquid, []} = Solid.render_with_errors(page, data)
+    assert IO.iodata_to_binary(liquid) == "12|34|123|65|1.0e+15|true||false"
+
+    assert {:ok, "1.0e15", _} =
+             Solid.Argument.render(
+               %Solid.Literal{value: 1.0e15, loc: nil},
+               %Solid.Context{render_mode: :mg},
+               []
+             )
+
+    assert {:ok, "1.0e+15", _} =
+             Solid.Argument.render(
+               %Solid.Literal{value: 1.0e15, loc: nil},
+               %Solid.Context{render_mode: :liquid},
+               []
+             )
+
+    assert {:ok, "HI"} = Solid.StandardFilter.apply("upcase", ["hi"], nil, custom_filters: nil)
+    assert Solid.StandardFilter.abs(-7) == 7
+    assert Solid.StandardFilter.abs("-7.5") == 7.5
+    assert Solid.StandardFilter.at_least(2, 5) == 5
+    assert Solid.StandardFilter.at_most(2, 5) == 2
+    assert Solid.StandardFilter.sum([1, 2, 3]) == 6
+    assert Solid.StandardFilter.sum(["1.0", "2"]) == 3.0
+  end
 end

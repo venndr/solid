@@ -33,4 +33,31 @@ defmodule Solid.StringHelperTest do
       assert StringHelper.downcase(text) == String.downcase(text)
     end
   end
+
+  test "concat short-circuits empty sides and slice short-circuits zero length" do
+    assert StringHelper.concat("", "hello") === "hello"
+    assert StringHelper.concat("hello", "") === "hello"
+    assert StringHelper.concat("", "") === ""
+    assert StringHelper.slice("e\u0301x", 1, 0) === ""
+    assert StringHelper.slice(<<255, 0>>, -5, 0) === ""
+  end
+
+  test "HTML escaping handles 7-13 byte chunks and escapes at every position" do
+    escapes = [{?<, "&lt;"}, {?>, "&gt;"}, {?&, "&amp;"}, {?", "&quot;"}, {?', "&#39;"}]
+
+    for len <- 0..20 do
+      plain = String.duplicate("a", len)
+      assert Solid.HTML.html_escape(plain) == plain
+      assert IO.iodata_to_binary(Solid.HTML.html_escape_to_iodata(plain)) == plain
+
+      for pos <- 0..max(len - 1, 0), len > 0, {byte, entity} <- escapes do
+        prefix = binary_part(plain, 0, pos)
+        suffix = binary_part(plain, pos + 1, len - pos - 1)
+        input = prefix <> <<byte>> <> suffix
+        expected = prefix <> entity <> suffix
+        assert Solid.HTML.html_escape(input) == expected
+        assert IO.iodata_to_binary(Solid.HTML.html_escape_to_iodata(input)) == expected
+      end
+    end
+  end
 end

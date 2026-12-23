@@ -76,9 +76,14 @@ defmodule Solid.Matcher.Builtins do
   def lookup(data, keys, opts, mode), do: lookup(data, keys, path_options(keys, mode, opts))
 
   @doc false
+  @compile {:inline, mg_mode?: 1}
+  def mg_mode?([{__MODULE__, :mg} | _]), do: true
+  def mg_mode?(opts), do: opts[__MODULE__] == :mg
+
+  @doc false
   def lookup(data, keys, opts) do
     case Solid.Matcher.impl_for(data) do
-      nil -> default(data).match(data, keys, opts)
+      nil -> match_default(data, keys, opts)
       impl -> resolve(impl, data, keys, opts)
     end
   end
@@ -110,13 +115,17 @@ defmodule Solid.Matcher.Builtins do
 
   def resolve(module, data, keys, opts) do
     cond do
+      module == builtin(data) and :erlang.module_loaded(module) and
+          function_exported?(module, :__solid_builtin__, 0) ->
+        match_default(data, keys, opts)
+
       accepts_options?(module) ->
         module.match(data, keys, opts)
 
       # An unconsolidated fallback protocol can return the Any module's
       # name even when an application has not installed that implementation.
       module == Solid.Matcher.Any ->
-        default(data).match(data, keys, opts)
+        match_default(data, keys, opts)
 
       true ->
         module.match(data, keys)
@@ -228,15 +237,30 @@ defmodule Solid.Matcher.Builtins do
       ] do
     defp builtin(value) when unquote(guard)(value),
       do: unquote(Module.concat(Solid.Matcher, type))
-
-    defp default(value) when unquote(guard)(value),
-      do: unquote(Module.concat(Solid.Matcher.Default, type))
   end
 
   defp builtin(value) when is_map(value) and not is_struct(value), do: Solid.Matcher.Map
   defp builtin(_), do: Solid.Matcher.Any
-  defp default(value) when is_map(value) and not is_struct(value), do: Solid.Matcher.Default.Map
-  defp default(_), do: Solid.Matcher.Default.Any
+
+  defp match_default(data, [], _opts), do: {:ok, data}
+
+  defp match_default(data, keys, opts) when is_map(data) and not is_struct(data),
+    do: Solid.Matcher.Default.Map.match(data, keys, opts)
+
+  defp match_default(data, keys, opts) when is_list(data),
+    do: Solid.Matcher.Default.List.match(data, keys, opts)
+
+  defp match_default(data, keys, opts) when is_bitstring(data),
+    do: Solid.Matcher.Default.BitString.match(data, keys, opts)
+
+  defp match_default(data, keys, opts) when is_tuple(data),
+    do: Solid.Matcher.Default.Tuple.match(data, keys, opts)
+
+  defp match_default(data, keys, opts) when is_atom(data),
+    do: Solid.Matcher.Default.Atom.match(data, keys, opts)
+
+  defp match_default(data, keys, opts),
+    do: Solid.Matcher.Default.Any.match(data, keys, opts)
 end
 
 defmodule Solid.Matcher.Default.Any do
@@ -250,9 +274,12 @@ defmodule Solid.Matcher.Default.List do
   @moduledoc false
   import Solid.Matcher.Builtins, only: [lookup: 3]
   def match(data, [], _), do: {:ok, data}
-  def match(data, ["first" | keys], opts), do: lookup(List.first(data), keys, opts)
+  def match([first | _], ["first" | keys], opts), do: lookup(first, keys, opts)
+  def match([], ["first" | keys], opts), do: lookup(nil, keys, opts)
   def match(data, ["last" | keys], opts), do: lookup(List.last(data), keys, opts)
   def match(data, ["size" | keys], opts), do: lookup(length(data), keys, opts)
+  def match([first | _], [0 | keys], opts), do: lookup(first, keys, opts)
+  def match([], [0 | _], _), do: {:error, :not_found}
 
   def match(data, [key | keys], opts) when is_integer(key) do
     case Enum.fetch(data, key) do
@@ -278,7 +305,7 @@ defmodule Solid.Matcher.Default.Map do
         lookup(value, keys, opts)
 
       _ when key == "first" ->
-        if opts[Solid.Matcher.Builtins] == :mg,
+        if Solid.Matcher.Builtins.mg_mode?(opts),
           do: {:error, :not_found},
           else: lookup(first_pair(data), keys, opts)
 
@@ -308,7 +335,7 @@ defmodule Solid.Matcher.Default.BitString do
 
   def match(data, [key | keys], opts) when key in ["first", "last"] do
     cond do
-      opts[Solid.Matcher.Builtins] == :mg -> {:error, :not_found}
+      Solid.Matcher.Builtins.mg_mode?(opts) -> {:error, :not_found}
       key == "first" -> lookup(String.first(data) || "", keys, opts)
       key == "last" -> lookup(String.last(data) || "", keys, opts)
     end

@@ -5,6 +5,9 @@ defmodule Solid.StringHelper do
 
   # The VM gives `a <> b` a growable buffer of at least 256 bytes. Only a long text
   # needs it, for a loop that goes on extending it. Build other results directly.
+  def concat("", b) when is_binary(b), do: b
+  def concat(a, "") when is_binary(a), do: a
+
   def concat(a, b) when byte_size(a) <= 64 do
     size = byte_size(a)
     <<a::binary-size(size), b::binary>>
@@ -15,6 +18,8 @@ defmodule Solid.StringHelper do
   def grapheme_length(string) do
     if ascii?(string), do: byte_size(string), else: String.length(string)
   end
+
+  def slice(string, _offset, 0) when is_binary(string), do: ""
 
   def slice(string, offset, length) do
     size = byte_size(string)
